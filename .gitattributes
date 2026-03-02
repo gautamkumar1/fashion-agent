@@ -1,0 +1,2 @@
+# Ensure shell scripts use LF in repo so Docker/Linux runs them without "bash\r" errors
+*.sh text eol=lf

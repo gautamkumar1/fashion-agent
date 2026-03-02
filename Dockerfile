@@ -51,6 +51,8 @@ COPY --from=builder /app/.cache /app/.cache
 
 # Entrypoint runs migrations then execs CMD (so DB has tables on first deploy / VPS)
 COPY scripts/docker-entrypoint.sh /app/scripts/docker-entrypoint.sh
+# Strip CRLF so script runs on Linux (avoids "bash\r: No such file or directory")
+RUN sed -i 's/\r$//' /app/scripts/docker-entrypoint.sh
 
 ENV PATH="/opt/venv/bin:$PATH" \
     HOME=/app \
