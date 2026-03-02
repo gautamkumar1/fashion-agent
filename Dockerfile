@@ -49,13 +49,17 @@ COPY --from=builder /app/app /app/app
 COPY --from=builder /app/prisma /app/prisma
 COPY --from=builder /app/.cache /app/.cache
 
+# Entrypoint runs migrations then execs CMD (so DB has tables on first deploy / VPS)
+COPY scripts/docker-entrypoint.sh /app/scripts/docker-entrypoint.sh
+
 ENV PATH="/opt/venv/bin:$PATH" \
     HOME=/app \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# Ensure app can read Prisma client and cache; make query-engine executable
+# Ensure app can read Prisma client and cache; make query-engine and entrypoint executable
 RUN chown -R app:app /app \
+    && chmod +x /app/scripts/docker-entrypoint.sh \
     && find /app/.cache -name 'query-engine-*' -type f -exec chmod +x {} \;
 
 USER app
@@ -66,4 +70,5 @@ EXPOSE 8003
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')" || exit 1
 
+ENTRYPOINT ["/app/scripts/docker-entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8003"]
