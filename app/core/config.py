@@ -29,7 +29,8 @@ class Settings(BaseSettings):
     VIBEVOICE_URL: str = "http://localhost:3000"
 
     # CORS: when allow_credentials=True, origins cannot be "*"; list allowed frontend origins (comma-separated).
-    CORS_ORIGINS: str = "http://localhost:5173"
+    # Include both localhost and 127.0.0.1 so it works from Docker or local dev.
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # Phase flags
     ENABLE_PHASE3_SQL_SECURITY: bool = True
