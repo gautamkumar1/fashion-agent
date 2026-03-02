@@ -1,0 +1,50 @@
+# Git and IDE
+.git
+.gitignore
+.cursor
+.vscode
+.idea
+*.swp
+*.swo
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.venv
+venv
+env
+.env
+.env.*
+!.env.example
+
+# Tests and coverage (optional: remove to exclude tests from image)
+# app/tests
+# .pytest_cache
+# .coverage
+# htmlcov
+
+# Docs and misc
+*.md
+docs
+.agents
+mcps
+
+# Frontend (backend only)
+frontend
+node_modules
+
+# Local data and logs
+*.log
+.DS_Store
+*.sqlite
+*.db
+
+# Docker
+Dockerfile*
+docker-compose*
+.dockerignore
+
+# Prisma: keep schema and generated; ignore migrations in image if you run them outside
+# prisma/migrations
