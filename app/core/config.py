@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     ISVIBEVOICE: bool = False
     VIBEVOICE_URL: str = "http://localhost:3000"
 
+    # CORS: when allow_credentials=True, origins cannot be "*"; list allowed frontend origins (comma-separated).
+    CORS_ORIGINS: str = "http://localhost:5173"
+
     # Phase flags
     ENABLE_PHASE3_SQL_SECURITY: bool = True
     ENABLE_PHASE4_RAG_GROUNDING: bool = True
