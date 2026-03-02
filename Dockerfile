@@ -34,9 +34,10 @@ FROM python:3.12-slim AS runtime
 
 WORKDIR /app
 
-# Runtime deps for PostgreSQL client only (no build-essential)
+# Runtime deps: libpq5 for PostgreSQL client, libatomic1 for Node (Prisma migrate uses Node internally)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq5 \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root user for security
