@@ -12,7 +12,8 @@ from langchain_core.messages import AIMessage, HumanMessage
 from qdrant_client import QdrantClient
 
 from app.core.config import Settings
-from app.core.embeddings import embed_query
+from app.core.vector_store import RAGVectorStore
+from app.core.embeddings import embed_query_for_rag
 from app.core.llm import chat
 from app.graph.state import AgentState
 from app.schemas.intent import AgentIntent
@@ -469,7 +470,7 @@ async def rag_node(
     state: AgentState,
     *,
     settings: Settings,
-    qdrant_client: QdrantClient,
+    vector_store: RAGVectorStore,
 ) -> dict:
     """RAG agent node: vector search or memory mode, then generate answer."""
     message = _last_user_message(state)
@@ -573,7 +574,7 @@ async def rag_node(
 
     embed_start = time.perf_counter()
     try:
-        query_vector = await embed_query(settings.EMBEDDING_URL, embed_query_text)
+        query_vector = await embed_query_for_rag(settings, embed_query_text)
         _append_step(
             trace,
             step="rag_embedding",
@@ -599,12 +600,7 @@ async def rag_node(
 
     retrieve_start = time.perf_counter()
     try:
-        response = qdrant_client.query_points(
-            collection_name=settings.QDRANT_COLLECTION_NAME,
-            query=query_vector,
-            limit=rag_top_k,
-            with_payload=True,
-        )
+        points = vector_store.query(query_vector, limit=rag_top_k)
     except Exception as e:
         logger.warning("RAG retrieval failed: %s", e)
         answer = "I couldn't search the document index. Please try again."
@@ -619,7 +615,7 @@ async def rag_node(
         )
         return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
 
-    points = list(response.points or [])
+    points = list(points or [])
     _append_step(
         trace,
         step="rag_retrieval",
@@ -1010,6 +1006,7 @@ async def hybrid_node(
     state: AgentState,
     *,
     settings: Settings,
+    vector_store: RAGVectorStore,
     qdrant_client: QdrantClient,
 ) -> dict:
     """Hybrid agent: produce candidates, run Stage-A gate and WRQS scoring, select final answer."""
@@ -1042,7 +1039,7 @@ async def hybrid_node(
     async def run_rag() -> dict[str, Any]:
         child_state = dict(state)
         child_state["debug_trace"] = deepcopy(trace)
-        return await rag_node(child_state, settings=settings, qdrant_client=qdrant_client)
+        return await rag_node(child_state, settings=settings, vector_store=vector_store)
 
     parallel_start = time.perf_counter()
     results = await asyncio.gather(run_sql(), run_rag(), return_exceptions=True)

@@ -30,6 +30,10 @@ from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.qdrant import create_qdrant_client
 from app.core.security import ALGORITHM
+from app.core.vector_store import (
+    QdrantVectorStore,
+    create_pinecone_vector_store,
+)
 from app.graph.graph import build_graph
 
 logger = logging.getLogger(__name__)
@@ -45,9 +49,16 @@ async def lifespan(app: FastAPI):
     app.state.qdrant = qdrant
 
     settings = get_settings()
+    if settings.ISQDRANTDB:
+        vector_store = QdrantVectorStore(settings, qdrant)
+        logger.info("RAG vector store: Qdrant")
+    else:
+        vector_store = create_pinecone_vector_store(settings)
+        logger.info("RAG vector store: Pinecone (namespace=%s)", settings.PINECONE_NAMESPACE)
+
     async with AsyncPostgresSaver.from_conn_string(settings.DATABASE_URL) as checkpointer:
         await checkpointer.setup()
-        graph = build_graph(settings, qdrant, checkpointer)
+        graph = build_graph(settings, qdrant, vector_store, checkpointer)
         app.state.graph = graph
         try:
             yield

@@ -16,8 +16,8 @@ async def test_hybrid_node_selects_candidate_and_emits_trace(monkeypatch) -> Non
             "debug_trace": {"steps": []},
         }
 
-    async def fake_rag_node(state, *, settings, qdrant_client):
-        del state, settings, qdrant_client
+    async def fake_rag_node(state, *, settings, vector_store):
+        del state, settings, vector_store
         return {
             "rag_result": "Shipping usually takes 3-5 days.",
             "rag_metadata": {
@@ -51,7 +51,9 @@ async def test_hybrid_node_selects_candidate_and_emits_trace(monkeypatch) -> Non
         "trace_request_id": "test-req",
         "debug_trace": {"request_id": "test-req", "steps": [], "called_agents": []},
     }
-    out = await nodes.hybrid_node(state, settings=settings, qdrant_client=object())
+    out = await nodes.hybrid_node(
+        state, settings=settings, vector_store=object(), qdrant_client=object()
+    )
     assert out["selected_candidate_id"] in {"r_sql", "r_rag", "r_plain", "r_guided"}
     assert isinstance(out["candidate_set"], list)
     assert isinstance(out["candidate_scores"], list)
@@ -68,8 +70,8 @@ async def test_hybrid_applies_wrqs_overrides_from_state(monkeypatch) -> None:
             "debug_trace": {"steps": []},
         }
 
-    async def fake_rag_node(state, *, settings, qdrant_client):
-        del state, settings, qdrant_client
+    async def fake_rag_node(state, *, settings, vector_store):
+        del state, settings, vector_store
         return {
             "rag_result": "RAG answer.",
             "rag_metadata": {
@@ -104,7 +106,9 @@ async def test_hybrid_applies_wrqs_overrides_from_state(monkeypatch) -> None:
         "trace_request_id": "test-req-override",
         "debug_trace": {"request_id": "test-req-override", "steps": [], "called_agents": []},
     }
-    out = await nodes.hybrid_node(state, settings=settings, qdrant_client=object())
+    out = await nodes.hybrid_node(
+        state, settings=settings, vector_store=object(), qdrant_client=object()
+    )
     trace_steps = out["debug_trace"]["steps"]
     assert any(step.get("step") == "hybrid_wrqs_override" for step in trace_steps)
 
@@ -113,8 +117,8 @@ async def test_hybrid_applies_wrqs_overrides_from_state(monkeypatch) -> None:
 async def test_rag_node_uses_adapted_top_k_and_query_expansion(monkeypatch) -> None:
     captured = {"embed_input": None, "limit": None}
 
-    async def fake_embed_query(url, text):
-        del url
+    async def fake_embed_query_for_rag(settings, text):
+        del settings
         captured["embed_input"] = text
         return [0.1, 0.2, 0.3]
 
@@ -127,13 +131,13 @@ async def test_rag_node_uses_adapted_top_k_and_query_expansion(monkeypatch) -> N
             self.score = score
             self.payload = {"chunk_id": f"c-{idx}", "doc_id": f"d-{idx}", "content": f"doc {idx}"}
 
-    class FakeQdrant:
-        def query_points(self, *, collection_name, query, limit, with_payload):
-            del collection_name, query, with_payload
+    class FakeVectorStore:
+        def query(self, query_vector, limit):
+            del query_vector
             captured["limit"] = limit
-            return SimpleNamespace(points=[FakePoint(0.91, "1"), FakePoint(0.81, "2"), FakePoint(0.77, "3"), FakePoint(0.7, "4")])
+            return [FakePoint(0.91, "1"), FakePoint(0.81, "2"), FakePoint(0.77, "3"), FakePoint(0.7, "4")]
 
-    monkeypatch.setattr(nodes, "embed_query", fake_embed_query)
+    monkeypatch.setattr(nodes, "embed_query_for_rag", fake_embed_query_for_rag)
     monkeypatch.setattr(nodes, "chat", fake_chat)
 
     settings = SimpleNamespace(
@@ -141,6 +145,7 @@ async def test_rag_node_uses_adapted_top_k_and_query_expansion(monkeypatch) -> N
         QDRANT_COLLECTION_NAME="test_collection",
         LLAMA_URL="http://example.local/chat",
         ENABLE_PHASE4_RAG_GROUNDING=False,
+        ISREMOVED_GATE=False,
         LEARNING_RAG_TOPK_BASE=12,
     )
     state = {
@@ -152,7 +157,7 @@ async def test_rag_node_uses_adapted_top_k_and_query_expansion(monkeypatch) -> N
         "clarify_mode": True,
     }
 
-    out = await nodes.rag_node(state, settings=settings, qdrant_client=FakeQdrant())
+    out = await nodes.rag_node(state, settings=settings, vector_store=FakeVectorStore())
     assert captured["limit"] == 18
     assert "Related terms and alternatives" in str(captured["embed_input"])
     assert out["messages"]

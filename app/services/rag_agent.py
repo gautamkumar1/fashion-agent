@@ -1,17 +1,16 @@
 """
 Human conversational RAG Agent (memory-aware)
 Supports:
-1) Knowledge retrieval from Qdrant
+1) Knowledge retrieval from Qdrant or Pinecone (via RAG vector store)
 2) Conversation memory recall from session history
 """
 
 import logging
 from typing import Any, List, Optional
 
-from qdrant_client import QdrantClient
-
 from app.core.config import Settings
-from app.core.embeddings import embed_query
+from app.core.vector_store import RAGVectorStore
+from app.core.embeddings import embed_query_for_rag
 from app.core.llm import chat
 
 logger = logging.getLogger(__name__)
@@ -90,7 +89,7 @@ def build_context(results: List[Any]) -> str:
 async def run(
     message: str,
     settings: Settings,
-    qdrant_client: QdrantClient,
+    vector_store: RAGVectorStore,
     conversation_history: Optional[List[dict]] = None,
 ) -> str:
 
@@ -120,21 +119,16 @@ async def run(
     # 📚 KNOWLEDGE MODE (VECTOR SEARCH)
     # =========================================================
 
-    query_vector = await embed_query(settings.EMBEDDING_URL, message)
+    query_vector = await embed_query_for_rag(settings, message)
 
-    response = qdrant_client.query_points(
-        collection_name=settings.QDRANT_COLLECTION_NAME,
-        query=query_vector,
-        limit=TOP_K,
-        with_payload=True,
-    )
+    points = vector_store.query(query_vector, limit=TOP_K)
 
-    if not response.points:
+    if not points:
         return "Hmm — I couldn’t find anything helpful. Could you rephrase?"
 
     # rank by similarity
     scored = sorted(
-        [p for p in response.points if p.score is not None],
+        [p for p in points if getattr(p, "score", None) is not None],
         key=lambda x: x.score,
         reverse=True
     )

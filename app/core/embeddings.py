@@ -1,9 +1,13 @@
 """Async embedding client for query-time vectors (same API as scripts/load_pdf_rag.py)."""
 
+from __future__ import annotations
+
 import logging
 from typing import Any
 
 import httpx
+
+from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +43,33 @@ async def embed_query(embedding_url: str, query: str) -> list[float]:
     if not vectors:
         raise ValueError("Embedding API returned no vector")
     return vectors[0]
+
+
+async def embed_query_openai(api_key: str, model: str, dimensions: int, query: str) -> list[float]:
+    """Embed a single query using OpenAI embeddings API (e.g. for Pinecone index)."""
+    if not (api_key or "").strip():
+        raise ValueError("OPENAI_API_KEY is required for Pinecone query embeddings")
+    try:
+        from openai import AsyncOpenAI
+    except ImportError as e:
+        raise ImportError("Install openai: pip install openai. Required for Pinecone RAG embeddings.") from e
+    client = AsyncOpenAI(api_key=api_key)
+    resp = await client.embeddings.create(input=[query], model=model, dimensions=dimensions)
+    if not resp.data or not resp.data[0].embedding:
+        raise ValueError("OpenAI embedding API returned no vector")
+    return resp.data[0].embedding
+
+
+async def embed_query_for_rag(settings: Settings, query: str) -> list[float]:
+    """Embed a query for RAG: use OpenAI (model/dim matching Pinecone index) when ISQDRANTDB is False, else EMBEDDING_URL."""
+    if getattr(settings, "ISQDRANTDB", True):
+        return await embed_query(settings.EMBEDDING_URL, query)
+    return await embed_query_openai(
+        settings.OPENAI_API_KEY,
+        settings.PINECONE_EMBEDDING_MODEL,
+        settings.PINECONE_EMBEDDING_DIMENSION,
+        query,
+    )
 
 
 async def embed_batch(embedding_url: str, texts: list[str]) -> list[list[float]]:
