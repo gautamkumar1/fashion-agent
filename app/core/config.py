@@ -9,10 +9,21 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_DAYS: int = 1
     API_V1_STR: str = "/api/v1"
 
-    # Qdrant (Docker / local)
+    # RAG vector store: True = Qdrant, False = Pinecone
+    ISQDRANTDB: bool = True
+
+    # Qdrant (Docker / local; used when ISQDRANTDB=True and for schema RAG / health)
     QDRANT_HOST: str
     QDRANT_PORT: int
     QDRANT_COLLECTION_NAME: str
+
+    # Pinecone (used for RAG document retrieval when ISQDRANTDB=False; namespace "rag")
+    PINECONE_API_KEY: str = ""
+    PINECONE_INDEX_NAME: str = "oasis-halo-vector-store"
+    PINECONE_NAMESPACE: str = "rag"
+    # Same model/dim as used when inserting into Pinecone (e.g. load_pdfs1_openai_pinecone_rag.py)
+    PINECONE_EMBEDDING_MODEL: str = "text-embedding-3-small"
+    PINECONE_EMBEDDING_DIMENSION: int = 1536
 
     # Embedding API
     EMBEDDING_URL: str

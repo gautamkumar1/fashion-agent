@@ -42,17 +42,23 @@ def _route_after_policy(state: AgentState) -> Literal["intent_router", "end"]:
 def build_graph(
     settings: Settings,
     qdrant_client: QdrantClient,
+    vector_store: object,
     checkpointer: AsyncPostgresSaver,
 ):
     """Build and compile the LangGraph agent orchestrator."""
     builder = StateGraph(AgentState)
 
-    # Bind settings and qdrant to node kwargs
+    # Bind settings, qdrant (for SQL/schema RAG), and vector_store (for RAG document retrieval)
     intent_node = partial(intent_router_node, settings=settings)
     policy_node = partial(policy_gate_node, settings=settings)
     sql_node_bound = partial(sql_node, settings=settings, qdrant_client=qdrant_client)
-    rag_node_bound = partial(rag_node, settings=settings, qdrant_client=qdrant_client)
-    hybrid_node_bound = partial(hybrid_node, settings=settings, qdrant_client=qdrant_client)
+    rag_node_bound = partial(rag_node, settings=settings, vector_store=vector_store)
+    hybrid_node_bound = partial(
+        hybrid_node,
+        settings=settings,
+        vector_store=vector_store,
+        qdrant_client=qdrant_client,
+    )
 
     builder.add_node("policy_gate", policy_node)
     builder.add_node("intent_router", intent_node)

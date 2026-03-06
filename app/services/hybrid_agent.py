@@ -4,10 +4,9 @@ import asyncio
 import logging
 from typing import List, Optional
 
-from qdrant_client import QdrantClient
-
 from app.core.config import Settings
 from app.core.llm import chat
+from app.core.vector_store import RAGVectorStore
 from app.services.language_helper import get_language_instruction
 from app.services.rag_agent import run as run_rag_agent
 from app.services.sql_agent import run as run_sql_agent
@@ -37,7 +36,7 @@ Combined answer:"""
 async def run(
     message: str,
     settings: Settings,
-    qdrant_client: QdrantClient,
+    vector_store: RAGVectorStore,
     conversation_history: Optional[List[dict]] = None,
     customer_id: Optional[int] = None,
     customer_name: Optional[str] = None,
@@ -58,7 +57,7 @@ async def run(
             customer_id=customer_id,
             customer_name=customer_name,
         ),
-        run_rag_agent(message, settings, qdrant_client, conversation_history=conversation_history),
+        run_rag_agent(message, settings, vector_store, conversation_history=conversation_history),
         return_exceptions=True,
     )
     sql_answer = results[0] if not isinstance(results[0], BaseException) else "The database query could not be completed."
