@@ -13,6 +13,17 @@ It depends on:
 - **External LLM HTTP API** (`LLAMA_URL`)
 - **External Embedding HTTP API** (`EMBEDDING_URL`)
 
+### Scripts
+
+| Script | Use |
+|--------|-----|
+| `scripts/load_pdf_rag.py` | Ingest PDF/DOCX into Qdrant for RAG |
+| `scripts/load_pdfs1_openai_pinecone_rag.py` | Ingest PDFs into Pinecone (OpenAI embeddings) |
+| `scripts/load_schema_embeddings.py` | Schema chunks → Qdrant for SQL-agent RAG |
+| `scripts/load_sql_schema_pinecone.py` | Schema chunks → Pinecone for SQL-agent RAG |
+| `scripts/load_csv_data.py` | Load CSVs into Postgres via Prisma |
+| `scripts/load_csv_to_mysql.py` | Load CSVs into MySQL |
+
 ---
 
 ### Installations / prerequisites (shared)
