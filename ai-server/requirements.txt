@@ -4,3 +4,4 @@ pydantic
 ollama
 sentence-transformers
 torch
+huggingface_hub

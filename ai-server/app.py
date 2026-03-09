@@ -4,6 +4,14 @@ from typing import List, Optional
 import ollama
 from sentence_transformers import SentenceTransformer
 import asyncio
+from huggingface_hub import login
+import os
+
+# -------------------------
+# HuggingFace Auth
+# -------------------------
+os.environ["HF_TOKEN"] = "HF_TOKEN_REDACTED"
+login(token=os.getenv("HF_TOKEN"))
 
 # -------------------------
 # App Init
