@@ -13,7 +13,9 @@ RUN apt-get update && apt-get install -y \
 COPY requirements.txt .
 
 RUN pip install --upgrade pip
-RUN pip install --no-cache-dir -r requirements.txt
+# Install CPU-only PyTorch first (smaller wheel, avoids ~779MB default download)
+RUN pip install --no-cache-dir torch==2.3.1 --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir -r requirements.txt --timeout 300 --retries 10
 
 COPY . .
 
