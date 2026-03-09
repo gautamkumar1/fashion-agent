@@ -1,0 +1,10 @@
+# Ollama — local LLM server
+# Use with: docker build -f dockerfile.ollama -t ollama .
+# Run: docker run -d --name ollama -p 11434:11434 -v ollama:/root/.ollama ollama
+
+FROM ollama/ollama
+
+EXPOSE 11434
+
+# Default: run ollama serve (already set in base image)
+# Persist models in a volume: -v ollama:/root/.ollama

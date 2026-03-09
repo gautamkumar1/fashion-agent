@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+pydantic
+ollama
+sentence-transformers
+torch

@@ -13,8 +13,9 @@ It depends on:
 - **External LLM HTTP API** (`LLAMA_URL`)
 - **External Embedding HTTP API** (`EMBEDDING_URL`)
 
-### Scripts
 
+### Scripts
+Link -> https://github.com/Onliest-LLC/AIChatbot/tree/main/scripts
 | Script | Use |
 |--------|-----|
 | `scripts/load_pdf_rag.py` | Ingest PDF/DOCX into Qdrant for RAG |
@@ -97,10 +98,49 @@ Ports:
 
 ### D) Migrate DB (create tables)
 
+This is required on first run (and any time you change the Prisma schema).
+
 ```bash
 python -m prisma migrate deploy
 ```
 
+### E) Load data (first run / when data changes)
+
+Run these from the **repo root**.
+
+#### 1) Load CSVs → Postgres
+
+Loads all CSV files from `data/csv files/` into Postgres.
+
+```bash
+python scripts/load_csv_data.py
+```
+
+If you add new CSV files/columns, you may need to update the mapping inside `scripts/load_csv_data.py`.
+
+#### 2) Load PDFs → Qdrant (RAG)
+
+Embeds documents from `data/Pdfs1/` and upserts them into Qdrant (RAG collection).
+
+```bash
+python scripts/load_pdf_rag.py
+```
+
+If you add new document types, update `scripts/load_pdf_rag.py` accordingly.
+
+#### 3) Load DB schema embeddings → Qdrant (SQL-agent RAG)
+
+Generates embeddings from `schema.prisma` and stores them in Qdrant for the SQL agent.
+
+```bash
+python scripts/load_schema_embeddings.py
+```
+
+If you add/remove tables or fields, re-run this.
+
+### Pinecone note (optional)
+
+If Pinecone already contains the latest embeddings (CSVs + schema + PDFs), you can skip Pinecone-related scripts. Only re-run Pinecone ingestion when you add/update CSVs, schema, or PDFs.
 ### E) Start backend (Uvicorn)
 
 ```bash
@@ -111,9 +151,9 @@ Backend URL: **`http://localhost:8003`**
 
 ---
 
-## Run option 2 — Docker Compose (backend + frontend + db + qdrant)
+## Run option 2 — Docker Compose (backend + frontend + db + qdrant + Llama)
 
-Use this when you want **everything containerized**.
+Use this when you want **everything containerized**. The stack also runs the **Llama endpoint** via the `ai-server` service (built from `ai-server/Dockerfile`).
 
 ### A) `.env` for Docker Compose
 
@@ -134,6 +174,16 @@ docker compose up --build
 URLs:
 - Backend: **`http://localhost:8003`**
 - Frontend: **`http://localhost:5173`**
+
+### C) Load data (first run / when data changes)
+
+After the stack is up, run the same ingestion scripts inside the backend container:
+
+```bash
+docker compose exec backend python scripts/load_csv_data.py
+docker compose exec backend python scripts/load_pdf_rag.py
+docker compose exec backend python scripts/load_schema_embeddings.py
+```
 
 ---
 ## Testing with curl (per API)
@@ -356,87 +406,43 @@ the frontend is available at **`http://localhost:5173`**.
 
 ## Open Source
 
-### Run Ollama with Docker (local LLM)
+### Runing ollama
 
-This backend can use **Ollama** as the LLM provider.
+This service exposes **Llama 3.1 8B** via FastAPI (chat and embed endpoints). It runs via the main `Dockerfile` and uses an **embedding model** for vector/embed endpoints.
 
-#### 1) Start Ollama container
+---
 
-```bash
-docker run -d \
-  --name ollama \
-  -p 11434:11434 \
-  -v ollama:/root/.ollama \
-  ollama/ollama
-```
+## Running Ollama with Docker (Llama 3.1 8B)
 
-Optional (Linux + NVIDIA GPU):
+### 1. Run Ollama with Docker
 
 ```bash
+docker build -f dockerfile.ollama -t ollama .
 docker run -d \
   --name ollama \
   --gpus all \
   -p 11434:11434 \
   -v ollama:/root/.ollama \
-  ollama/ollama
+  ollama
 ```
 
-#### 2) Pull and run Llama 3.1 8B
+The `-v ollama:/root/.ollama` volume keeps downloaded models across container restarts.
 
-Pull the model:
+### 2. Download and run Llama 3.1 8B
 
 ```bash
 docker exec -it ollama ollama pull llama3.1:8b
+docker exec -it ollama ollama run llama3.1:8b  
 ```
 
-Run an interactive prompt (quick smoke test):
+### 3. Run this AI server (FastAPI)
+
+Build and run so it talks to Ollama; Llama 3.1 8B is exposed as `/chat` (and the server uses an embedding model for `/embed`).
 
 ```bash
-docker exec -it ollama ollama run llama3.1:8b
+docker build -f Dockerfile -t ai-server .
+docker run -d --name ai-server -p 8001:8001 ai-server
 ```
-
-#### 3) Point this backend at Ollama
-
-If the backend runs **locally** (Uvicorn on host):
-
-```env
-LLAMA_URL=http://localhost:11434/v1/chat/completions
-LLAMA_MODEL=llama3.1:8b
-```
-
-If the backend runs **in Docker Compose** (backend container), use host reachability:
-
-```env
-LLAMA_URL=http://host.docker.internal:11434/v1/chat/completions
-LLAMA_MODEL=llama3.1:8b
-```
-
-#### 4) Test Ollama endpoints directly (optional)
-
-Ollama native endpoint:
-
-```bash
-curl -sS http://localhost:11434/api/generate -d '{
-  "model": "llama3.1:8b",
-  "prompt": "Say hello in one short sentence.",
-  "stream": false
-}' | python -m json.tool
-```
-
-### Expose Llama 3.1 8B + embeddings via FastAPI (`ai-server`)
-
-You need to log in to our server/instance (SSH) to run this.
-
-#### Run steps
-
-```bash
-cd ai-server
-source venv/bin/activate
-pip install fastapi pydantic uvicorn ollama sentence-transformers
-uvicorn app:app --host 0.0.0.0 --port 8001
-```
-
-#### curl tests
 
 Chat:
 
@@ -456,89 +462,74 @@ curl -sS -X POST http://localhost:8001/embed \
   | python -m json.tool
 ```
 
-### Run VibeVoice TTS (GPU) via Docker (`vibevoice-tts`)
 
-You need to log in to our server/instance (SSH) to run this.
+### VibeVoice (Docker) + API
 
-#### 1) Download VibeVoice model (Hugging Face)
+Link -> 
 
-Authenticate:
+This folder builds a Docker image that:
+- Clones Microsoft’s `VibeVoice` repo
+- Replaces `demo/web/app.py` with the `app.py` in this folder (adds an HTTP TTS API)
+- Runs the official `demo/vibevoice_realtime_demo.py` server (FastAPI + WebSocket UI)
 
-```bash
-hf auth login
-```
+By default, the server listens on **port 3000**.
 
-Download the model:
+## Step 1: Download the model locally
 
-```bash
-python3 - <<'EOF'
-from huggingface_hub import snapshot_download
-snapshot_download(
-    repo_id="microsoft/VibeVoice-Realtime-0.5B",
-    local_dir="/root/vibevoice-model"
-)
-EOF
-```
-
-#### 2) Build the VibeVoice Docker image
+1) Install the downloader dependency:
 
 ```bash
-cd vibevoice-tts
-docker build -t vibevoice .
+python3 -m pip install --upgrade huggingface_hub
 ```
 
-Dockerfile (reference):
+2) Download:
 
-```dockerfile
-FROM pytorch/pytorch:2.3.1-cuda12.1-cudnn8-runtime
-
-WORKDIR /app
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    git \
-    ffmpeg \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
-# Upgrade pip
-RUN pip install --upgrade pip
-
-# Clone VibeVoice
-RUN git clone https://github.com/microsoft/VibeVoice.git
-
-WORKDIR /app/VibeVoice
-
-# Install VibeVoice
-RUN pip install -e .
-
-RUN pip install transformers==4.41.2
-
-EXPOSE 7860
-
-CMD ["python", "demo/vibevoice_realtime_demo.py", "--port", "7860", "--device", "cuda"]
+```bash
+HF_TOKEN="YOUR_HUGGINGFACE_TOKEN" \
+VIBEVOICE_MODEL_DIR="$PWD/vibevoice-model" \
+python3 model-download.py
 ```
 
-#### 3) Run the container (mount model + expose port)
+## Step 2: Build the Docker image
+
+From the repo root:
+
+```bash
+docker build -t vibevoice-tts ./vibevoice-tts
+```
+
+## Step 3: Run the container
 
 ```bash
 docker run -d \
   --gpus all \
   --ipc=host \
-  -p 7860:7860 \
-  -v /root/vibevoice-model:/model \
+  -p 3000:3000 \
+  -v "$PWD/vibevoice-model":/model \
   --name vibevoice \
-  vibevoice \
+  vibevoice-tts \
   python demo/vibevoice_realtime_demo.py \
-    --port 7860 \
-    --device cuda \
-    --model_path /model
+  --port 3000 \
+  --device cuda \
+  --model_path /model
 ```
 
-#### 4) Where the TTS API is implemented
+## Step 4: Open the UI
 
-If you need to see the TTS API we exposed (and voice-selection config), go to:
+If everything is running correctly, open:
+- `http://localhost:3000/`
 
-`~/VibeVoice/demo/web/app.py`
+## API usage
 
-You can access the VibeVoice UI at `http://localhost:3000`.
+This repo’s `app.py` adds a simple HTTP endpoint:
+
+- `POST /tts` → returns `audio/wav`
+
+Example:
+
+```bash
+curl -sS -X POST "http://localhost:3000/tts" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Hello from VibeVoice","voice":"en-Carter_man","cfg_scale":1.5}' \
+  --output out.wav
+```
