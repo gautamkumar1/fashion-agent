@@ -1,7 +1,7 @@
-fastapi
-uvicorn[standard]
-pydantic
-ollama
-sentence-transformers
-torch
-huggingface_hub
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.8.2
+ollama==0.3.3
+sentence-transformers==3.0.1
+torch==2.3.1
+huggingface_hub==0.24.6
