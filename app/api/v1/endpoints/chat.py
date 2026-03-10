@@ -400,6 +400,29 @@ async def post_chat(
     if response_lang and content:
         content = await translate_to_language(content, response_lang, settings)
 
+    # Create support ticket when the flow returned a create request
+    create_request = result.get("support_ticket_create_request")
+    if isinstance(create_request, dict) and create_request.get("category") and create_request.get("body"):
+        try:
+            support_ticket = await prisma.supportticket.create(
+                data={
+                    "sessionId": session_id,
+                    "userId": current_user.id if current_user else None,
+                    "customerId": customer_id,
+                    "category": str(create_request["category"]),
+                    "body": str(create_request["body"]),
+                    "unansweredQuestionSummary": create_request.get("unanswered_question"),
+                    "status": "open",
+                }
+            )
+            ticket_id = support_ticket.id
+            if ticket_id is not None:
+                content = (content or "").strip()
+                suffix = f" Your support ticket #{ticket_id} has been created."
+                content = (content + suffix) if content else suffix.strip()
+        except Exception as e:
+            logger.warning("Support ticket creation failed: %s", e)
+
     debug_trace = result.get("debug_trace")
     if not isinstance(debug_trace, dict):
         debug_trace = base_trace

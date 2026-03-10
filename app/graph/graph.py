@@ -15,6 +15,8 @@ from app.graph.nodes import (
     policy_gate_node,
     rag_node,
     sql_node,
+    support_ticket_node,
+    support_ticket_router_node,
 )
 from app.graph.state import AgentState
 
@@ -39,6 +41,14 @@ def _route_after_policy(state: AgentState) -> Literal["intent_router", "end"]:
     return "end"
 
 
+def _route_after_support_ticket_router(state: AgentState) -> Literal["support_ticket", "policy_gate"]:
+    """Route to support ticket flow or normal policy gate."""
+    route = state.get("support_ticket_route") or "normal"
+    if route == "support_ticket":
+        return "support_ticket"
+    return "policy_gate"
+
+
 def build_graph(
     settings: Settings,
     qdrant_client: QdrantClient,
@@ -60,13 +70,26 @@ def build_graph(
         qdrant_client=qdrant_client,
     )
 
+    support_ticket_node_bound = partial(support_ticket_node, settings=settings)
+
+    builder.add_node("support_ticket_router", support_ticket_router_node)
+    builder.add_node("support_ticket", support_ticket_node_bound)
     builder.add_node("policy_gate", policy_node)
     builder.add_node("intent_router", intent_node)
     builder.add_node("sql_agent", sql_node_bound)
     builder.add_node("rag_agent", rag_node_bound)
     builder.add_node("hybrid_agent", hybrid_node_bound)
 
-    builder.add_edge(START, "policy_gate")
+    builder.add_edge(START, "support_ticket_router")
+    builder.add_conditional_edges(
+        "support_ticket_router",
+        _route_after_support_ticket_router,
+        {
+            "support_ticket": "support_ticket",
+            "policy_gate": "policy_gate",
+        },
+    )
+    builder.add_edge("support_ticket", END)
     builder.add_conditional_edges(
         "policy_gate",
         _route_after_policy,

@@ -45,3 +45,10 @@ class AgentState(MessagesState):
     lang_pref: Optional[str] = None
     correction_hints: Optional[list[str]] = None
     sql_memory: Optional[dict[str, Any]] = None  # SQL query memory for conversation context
+    # Support ticket flow (when Halo cannot answer)
+    support_ticket_offer_sent: Optional[bool] = None
+    unanswered_question: Optional[str] = None
+    support_ticket_flow: Optional[str] = None
+    support_ticket_draft: Optional[dict[str, Any]] = None
+    support_ticket_create_request: Optional[dict[str, Any]] = None
+    support_ticket_route: Optional[Literal["normal", "support_ticket"]] = None

@@ -49,6 +49,12 @@ from app.services.sql_validator import (
 )
 from app.services.wrqs_config import WRQSConfig, get_default_wrqs_config
 from app.services.wrqs_scoring import score_candidate, select_best_candidate
+from app.services.support_ticket_config import (
+    AFFIRMATIVE_REPLIES,
+    SUPPORT_TICKET_CATEGORIES,
+    SUPPORT_TICKET_CATEGORIES_LOWER,
+    SUPPORT_TICKET_OFFER_SENTENCE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +237,180 @@ def _agent_steps(trace: Optional[dict[str, Any]], agent: str) -> list[dict[str, 
 # ---------------------------------------------------------------------
 # NODES
 # ---------------------------------------------------------------------
+
+
+def _is_affirmative(text: str) -> bool:
+    """True if the user message is an affirmative reply (e.g. yes, sure)."""
+    normalized = (text or "").strip().lower()
+    return normalized in AFFIRMATIVE_REPLIES
+
+
+def _parse_category(user_input: str) -> Optional[str]:
+    """Map user message to a support ticket category, or None if unclear."""
+    raw = (user_input or "").strip().lower()
+    if not raw:
+        return None
+    for i, cat_lower in enumerate(SUPPORT_TICKET_CATEGORIES_LOWER):
+        if raw == cat_lower or raw == cat_lower[:1] or cat_lower.startswith(raw):
+            return SUPPORT_TICKET_CATEGORIES[i]
+    if "bill" in raw or "payment" in raw:
+        return "Billing"
+    if "tech" in raw or "bug" in raw or "error" in raw:
+        return "Technical"
+    if "account" in raw or "login" in raw:
+        return "Account"
+    if "return" in raw or "refund" in raw:
+        return "Returns"
+    return "Other"
+
+
+async def support_ticket_router_node(state: AgentState, **kwargs: Any) -> dict:
+    """Route to support ticket flow when offer was sent and user said yes, or when already in flow."""
+    support_ticket_flow = state.get("support_ticket_flow") or ""
+    support_ticket_offer_sent = state.get("support_ticket_offer_sent") is True
+    messages = state.get("messages") or []
+    last_user_content = ""
+    for m in reversed(messages):
+        if isinstance(m, HumanMessage):
+            last_user_content = m.content if isinstance(m.content, str) else str(m.content)
+            break
+    if support_ticket_flow:
+        return {"support_ticket_route": "support_ticket"}
+    if support_ticket_offer_sent and _is_affirmative(last_user_content):
+        return {
+            "support_ticket_route": "support_ticket",
+            "support_ticket_flow": "verify",
+            "support_ticket_offer_sent": False,
+            "support_ticket_draft": {},
+        }
+    return {"support_ticket_route": "normal"}
+
+
+async def support_ticket_node(
+    state: AgentState,
+    *,
+    settings: Settings,
+    **kwargs: Any,
+) -> dict:
+    """Run one step of the support ticket creation flow; no DB write (endpoint does that)."""
+    flow = (state.get("support_ticket_flow") or "").strip()
+    draft = dict(state.get("support_ticket_draft") or {})
+    unanswered_question = (state.get("unanswered_question") or "").strip()
+    messages = state.get("messages") or []
+    last_user = ""
+    for m in reversed(messages):
+        if isinstance(m, HumanMessage):
+            last_user = m.content if isinstance(m.content, str) else str(m.content)
+            break
+    last_user = last_user.strip()
+
+    # Step: verify (first time) -> ask for email
+    if flow == "verify":
+        reply = "Please confirm your email address for this ticket."
+        return {
+            "messages": [AIMessage(content=reply)],
+            "support_ticket_flow": "verify_asked",
+            "support_ticket_draft": draft,
+        }
+    # Step: verify_asked -> store email, ask category
+    if flow == "verify_asked":
+        draft["verification_answer"] = last_user or "(not provided)"
+        cats = ", ".join(SUPPORT_TICKET_CATEGORIES)
+        reply = f"Under what category should we create this ticket? Choose one: {cats}."
+        return {
+            "messages": [AIMessage(content=reply)],
+            "support_ticket_flow": "category_asked",
+            "support_ticket_draft": draft,
+        }
+    # Step: category_asked -> parse category, ask body or use summary
+    if flow == "category_asked":
+        category = _parse_category(last_user)
+        if not category:
+            category = "Other"
+        draft["category"] = category
+        if unanswered_question:
+            reply = (
+                f"Category set to **{category}**. I'll use your original question as the ticket body. "
+                "You can add more details now, or reply with 'use summary' to submit as is."
+            )
+        else:
+            reply = f"Category set to **{category}**. Please describe your issue in a few words (this will be the ticket body)."
+        return {
+            "messages": [AIMessage(content=reply)],
+            "support_ticket_flow": "body_asked",
+            "support_ticket_draft": draft,
+        }
+    # Step: body_asked -> set body, show summary and ask confirm
+    if flow == "body_asked":
+        if last_user and "use summary" not in last_user.lower():
+            body = last_user
+        else:
+            body = unanswered_question or last_user or "No description provided."
+        draft["body"] = body
+        draft["unanswered_question"] = unanswered_question
+        summary = f"**Category:** {draft.get('category', 'N/A')}\n\n**Body:** {body}\n\nIs this correct? Reply Yes or No."
+        return {
+            "messages": [AIMessage(content=summary)],
+            "support_ticket_flow": "confirm_asked",
+            "support_ticket_draft": draft,
+        }
+    # Step: confirm_asked -> yes -> create_request; no -> modify_asked
+    if flow == "confirm_asked":
+        is_yes = _is_affirmative(last_user)
+        if is_yes:
+            create_request = {
+                "category": draft.get("category") or "Other",
+                "body": draft.get("body") or unanswered_question or "No description.",
+                "unanswered_question": draft.get("unanswered_question") or unanswered_question,
+            }
+            return {
+                "messages": [AIMessage(content="Your support ticket has been submitted.")],
+                "support_ticket_flow": None,
+                "support_ticket_draft": None,
+                "support_ticket_create_request": create_request,
+            }
+        reply = "What would you like to change? You can say 'category', 'body', or 'both'."
+        return {
+            "messages": [AIMessage(content=reply)],
+            "support_ticket_flow": "modify_asked",
+            "support_ticket_draft": draft,
+        }
+    # Step: modify_asked -> re-ask category and/or body, then confirm_asked again
+    if flow == "modify_asked":
+        lower = last_user.lower()
+        if "both" in lower or "category" in lower:
+            draft["category"] = None
+        if "both" in lower or "body" in lower:
+            draft["body"] = None
+        if draft.get("category") is None:
+            cats = ", ".join(SUPPORT_TICKET_CATEGORIES)
+            reply = f"Please choose a category again: {cats}."
+            return {
+                "messages": [AIMessage(content=reply)],
+                "support_ticket_flow": "category_asked",
+                "support_ticket_draft": draft,
+            }
+        if draft.get("body") is None:
+            reply = "Please provide the ticket body again (or say 'use summary' to use your original question)."
+            return {
+                "messages": [AIMessage(content=reply)],
+                "support_ticket_flow": "body_asked",
+                "support_ticket_draft": draft,
+            }
+        body = draft.get("body") or unanswered_question or "No description."
+        summary = f"**Category:** {draft.get('category', 'N/A')}\n\n**Body:** {body}\n\nIs this correct? Reply Yes or No."
+        return {
+            "messages": [AIMessage(content=summary)],
+            "support_ticket_flow": "confirm_asked",
+            "support_ticket_draft": draft,
+        }
+    # Fallback: treat as verify
+    reply = "Please confirm your email address for this ticket."
+    return {
+        "messages": [AIMessage(content=reply)],
+        "support_ticket_flow": "verify_asked",
+        "support_ticket_draft": draft,
+    }
 
 
 async def policy_gate_node(
@@ -682,7 +862,7 @@ async def rag_node(
             )
 
         if top_score < retrieval_threshold:
-            answer = "I want to make sure I understand — could you explain a bit more?"
+            answer = "I want to make sure I understand — could you explain a bit more?" + SUPPORT_TICKET_OFFER_SENTENCE
             _append_step(
                 trace,
                 step="rag_quality_gate",
@@ -702,6 +882,8 @@ async def rag_node(
                 "rag_result": answer,
                 "rag_metadata": rag_metadata,
                 "debug_trace": trace,
+                "support_ticket_offer_sent": True,
+                "unanswered_question": message,
             }
 
     context = _build_context(strong)
@@ -772,7 +954,7 @@ async def rag_node(
             min_retrieval_confidence=wrqs_config.min_retrieval_confidence,
             min_support_ratio=min_support,
         ):
-            answer = "I want to make sure this is accurate. Could you clarify what detail you need most?"
+            answer = "I want to make sure this is accurate. Could you clarify what detail you need most?" + SUPPORT_TICKET_OFFER_SENTENCE
             grounding_fallback = True
             _append_step(
                 trace,
@@ -804,12 +986,16 @@ async def rag_node(
         "grounding_fallback": grounding_fallback,
         "explainability": explainability or {},
     }
-    return {
+    out = {
         "messages": [AIMessage(content=answer)],
         "rag_result": answer,
         "rag_metadata": rag_metadata,
         "debug_trace": trace,
     }
+    if grounding_fallback:
+        out["support_ticket_offer_sent"] = True
+        out["unanswered_question"] = message
+    return out
 
 
 # ---------------------------------------------------------------------
@@ -1358,6 +1544,23 @@ async def hybrid_node(
     ]
 
     _set_trace_intent(trace, "hybrid")
+    no_sql = (sql_answer or "").strip() == "No relevant data was found in the database."
+    no_rag = (rag_answer or "").strip() == "No relevant information was found in the documents."
+    if no_sql and no_rag:
+        final_answer = (final_answer or "").strip() + SUPPORT_TICKET_OFFER_SENTENCE
+        return {
+            "messages": [AIMessage(content=final_answer)],
+            "sql_result": sql_answer,
+            "rag_result": rag_answer,
+            "sql_metadata": sql_metadata,
+            "rag_metadata": rag_metadata,
+            "candidate_set": candidate_set,
+            "candidate_scores": candidate_scores,
+            "selected_candidate_id": selected_candidate_id,
+            "debug_trace": trace,
+            "support_ticket_offer_sent": True,
+            "unanswered_question": message,
+        }
     return {
         "messages": [AIMessage(content=final_answer)],
         "sql_result": sql_answer,
