@@ -101,15 +101,16 @@ model Customer {
   dob       DateTime @db.Date
   email     String?
   phoneno   String?
-  tickets   Ticket[]
-  user      User?
-  chatEvents ChatEventLog[]
-  chatFeedback ChatFeedback[]
+  tickets         Ticket[]
+  user            User?
+  chatEvents      ChatEventLog[]
+  chatFeedback    ChatFeedback[]
   sessionFeatures SessionFeature[]
   correctionMemories CorrectionMemory[]
   handoffQueueItems HandoffQueue[]
   learningConsentPreferences LearningConsentPreference[]
   learningExclusionAudits LearningExclusionAudit[]
+  supportTickets  SupportTicket[]
 
   @@map("customer")
 }
@@ -147,6 +148,7 @@ model User {
   learningExclusionAudits LearningExclusionAudit[]
   goldenConversationRuns GoldenConversationRun[]
   canaryRolloutRuns CanaryRolloutRun[]
+  supportTickets   SupportTicket[]
   createdAt       DateTime @default(now()) @map("created_at")
   updatedAt       DateTime @updatedAt @map("updated_at")
 
@@ -262,18 +264,40 @@ model TicketItem {
 // ---------------------------------------------------------------------------
 
 model ChatSession {
-  id        String        @id @default(uuid())
-  createdAt DateTime      @default(now())
-  updatedAt DateTime      @updatedAt
-  messages  ChatMessage[]
-  chatEvents ChatEventLog[]
-  chatFeedback ChatFeedback[]
+  id              String         @id @default(uuid())
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  messages       ChatMessage[]
+  chatEvents     ChatEventLog[]
+  chatFeedback   ChatFeedback[]
   sessionFeatures SessionFeature?
   correctionMemories CorrectionMemory[]
   handoffQueueItems HandoffQueue[]
   learningExclusionAudits LearningExclusionAudit[]
+  supportTickets SupportTicket[]
 
   @@map("chat_session")
+}
+
+model SupportTicket {
+  id                      String    @id @default(uuid())
+  sessionId               String    @map("session_id")
+  session                 ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  userId                  Int?      @map("user_id")
+  user                    User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  customerId              Int?      @map("customer_id")
+  customer                Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  category                String
+  body                    String    @db.Text
+  unansweredQuestionSummary String? @map("unanswered_question_summary") @db.Text
+  status                  String    @default("open")
+  createdAt               DateTime  @default(now()) @map("created_at")
+  updatedAt               DateTime  @updatedAt @map("updated_at")
+
+  @@index([sessionId])
+  @@index([userId])
+  @@index([customerId])
+  @@map("support_ticket")
 }
 
 model ChatMessage {
