@@ -33,5 +33,7 @@ Build and run so it talks to Ollama; Llama 3.1 8B is exposed as `/chat` (and the
 
 ```bash
 docker build -f Dockerfile -t ai-server .
-docker run -d --name ai-server -p 8001:8001 ai-server
+
+docker run -d -p 8001:8001 --add-host=host.docker.internal:host-gateway -e OLLAMA_HOST=http://host.docker.internal:11434 ai-server
+ 
 ```

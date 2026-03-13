@@ -1,28 +1,17 @@
-FROM pytorch/pytorch:2.3.1-cuda12.1-cudnn8-runtime
+FROM nvcr.io/nvidia/pytorch:24.07-py3
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ffmpeg \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Upgrade pip
-RUN pip install --upgrade pip
-
-# Clone VibeVoice
 RUN git clone https://github.com/microsoft/VibeVoice.git
-
 WORKDIR /app/VibeVoice
+RUN pip install --no-cache-dir -e .[streamingtts]
 
-# Install VibeVoice
-RUN pip install -e .
-
-RUN pip install --no-cache-dir "fastapi>=0.110" "uvicorn[standard]>=0.27" "huggingface_hub>=0.22"
-
-RUN pip install transformers==4.41.2
+RUN pip install flash-attn --no-build-isolation
 
 COPY app.py /app/VibeVoice/demo/web/app.py
 

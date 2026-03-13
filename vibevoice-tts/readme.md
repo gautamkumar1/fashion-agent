@@ -1,13 +1,8 @@
 # VibeVoice (Docker) + API
 
-This folder builds a Docker image that:
-- Clones Microsoft’s `VibeVoice` repo
-- Replaces `demo/web/app.py` with the `app.py` in this folder (adds an HTTP TTS API)
-- Runs the official `demo/vibevoice_realtime_demo.py` server (FastAPI + WebSocket UI)
-
-By default, the server listens on **port 3000**.
-
 ## Step 1: Download the model locally
+
+If you want to use a local model path instead of Hugging Face at runtime:
 
 1) Install the downloader dependency:
 
@@ -23,38 +18,41 @@ VIBEVOICE_MODEL_DIR="$PWD/vibevoice-model" \
 python3 model-download.py
 ```
 
+If you skip this, the demo will use `microsoft/VibeVoice-Realtime-0.5B` from Hugging Face by default (requires network on first run).
+
+---
+
 ## Step 2: Build the Docker image
 
-From the repo root:
+From the **repo root** (parent of `vibevoice-tts`):
 
 ```bash
 docker build -t vibevoice-tts ./vibevoice-tts
 ```
 
-## Step 3: Run the container
+---
 
+## Step 3: Run the container (with GPU)
 ```bash
 docker run -d \
   --gpus all \
   --ipc=host \
   -p 3000:3000 \
-  -v "$PWD/vibevoice-model":/model \
   --name vibevoice \
-  vibevoice-tts \
-  python demo/vibevoice_realtime_demo.py \
-  --port 3000 \
-  --device cuda \
-  --model_path /model
+  vibevoice-tts
 ```
+---
 
 ## Step 4: Open the UI
 
 If everything is running correctly, open:
-- `http://localhost:3000/`
+
+- **UI:** `http://localhost:3000/`
+
+---
 
 ## API usage
 
-This repo’s `app.py` adds a simple HTTP endpoint:
 
 - `POST /tts` → returns `audio/wav`
 

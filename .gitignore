@@ -12,3 +12,9 @@ self.md
 self-learning-phase-4-5-runbook.md
 self-learning-phase-6-8-runbook.md
 .cursor/
+__pycache__/
+*.pyc
+.env
+ai-chatbot-env/
+ai-server-env/
+vibevoice-model/
