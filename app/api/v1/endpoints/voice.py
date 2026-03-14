@@ -35,17 +35,28 @@ async def text_to_speech(
 
     if settings.ISVIBEVOICE:
         url = f"{settings.VIBEVOICE_URL.rstrip('/')}/tts"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                url,
-                headers={"Content-Type": "application/json"},
-                json={"text": body.text},
-            )
-            if response.status_code != 200:
-                logger.warning("VibeVoice TTS failed: %s", response.text)
-                raise HTTPException(status_code=502, detail="TTS synthesis failed")
-            media_type = response.headers.get("content-type") or "audio/mpeg"
-            return Response(content=response.content, media_type=media_type)
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(
+                    url,
+                    headers={"Content-Type": "application/json"},
+                    json={"text": body.text},
+                )
+                if response.status_code != 200:
+                    msg = response.text or response.reason_phrase or f"HTTP {response.status_code}"
+                    logger.warning("VibeVoice TTS failed: %s", msg)
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"TTS synthesis failed: {msg}",
+                    )
+                media_type = response.headers.get("content-type") or "audio/mpeg"
+                return Response(content=response.content, media_type=media_type)
+        except httpx.RequestError as e:
+            logger.warning("VibeVoice TTS request error: %s", e)
+            raise HTTPException(
+                status_code=502,
+                detail=f"TTS service unreachable: {e!s}",
+            ) from e
 
     if not settings.OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OpenAI API not configured")

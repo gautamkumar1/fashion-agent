@@ -24,11 +24,13 @@ from vibevoice.processor.vibevoice_streaming_processor import (
     VibeVoiceStreamingProcessor,
 )
 from vibevoice.modular.streamer import AudioStreamer
+from fastapi.middleware.cors import CORSMiddleware
 
 import copy
 
 BASE = Path(__file__).parent
 SAMPLE_RATE = 24_000
+
 
 
 def get_timestamp():
@@ -79,7 +81,16 @@ class StreamingTTSService:
         elif self.device == "cuda":
             load_dtype = torch.bfloat16
             device_map = 'cuda'
-            attn_impl_primary = "flash_attention_2"
+            # FlashAttention only supports up to Hopper (sm_90). Blackwell (sm_120) and newer need SDPA.
+            try:
+                major, _ = torch.cuda.get_device_capability()
+                if major >= 12:
+                    attn_impl_primary = "sdpa"
+                    print("Blackwell or newer GPU detected (sm_120+); using SDPA instead of Flash Attention.")
+                else:
+                    attn_impl_primary = "flash_attention_2"
+            except Exception:
+                attn_impl_primary = "sdpa"
         else:
             load_dtype = torch.float32
             device_map = 'cpu'
@@ -348,6 +359,15 @@ def _wav_header(sample_rate: int, num_samples: int, num_channels: int = 1, bits_
 
 app = FastAPI()
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 @app.on_event("startup")
 async def _startup() -> None:
