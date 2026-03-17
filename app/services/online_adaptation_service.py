@@ -19,7 +19,7 @@ from app.services.wrqs_config import WRQSConfig, get_default_wrqs_config
 class SessionFeatureSnapshot:
     session_id: str
     user_id: Optional[int]
-    customer_id: Optional[int]
+    customer_id: Optional[str]
     turn_index: int
     rephrase_count: int
     explain_clicks: int
@@ -160,7 +160,7 @@ async def get_or_create_session_feature(
     *,
     session_id: str,
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
 ) -> SessionFeatureSnapshot:
     """Ensure session_features row exists and return snapshot."""
     await prisma.execute_raw(

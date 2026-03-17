@@ -11,7 +11,7 @@ from qdrant_client import QdrantClient
 
 from app.core.config import get_settings
 from app.core.security import ALGORITHM
-from app.schemas.auth import CustomerOut, UserOut
+from app.schemas.auth import UserOut
 
 settings = get_settings()
 oauth2_scheme = OAuth2PasswordBearer(
@@ -51,28 +51,14 @@ async def _user_from_token(token: str, prisma: Prisma) -> UserOut:
     except (JWTError, ValueError):
         raise credentials_exception
 
-    user = await prisma.user.find_unique(where={"id": user_id}, include={"customer": True})
+    user = await prisma.user.find_unique(where={"id": user_id})
     if user is None:
         raise credentials_exception
-    customer = getattr(user, "customer", None)
-    customer_out = (
-        CustomerOut(
-            id=customer.id,
-            firstname=customer.firstname,
-            lastname=customer.lastname,
-            email=getattr(customer, "email", None),
-            phoneno=getattr(customer, "phoneno", None),
-        )
-        if customer
-        else None
-    )
-    customer_id = getattr(user, "customerId", None) or getattr(user, "customer_id", None)
     return UserOut(
         id=user.id,
         email=user.email,
         name=user.name,
-        customer_id=customer_id,
-        customer=customer_out,
+        customer_id=user.customerId,
     )
 
 

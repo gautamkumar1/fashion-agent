@@ -39,27 +39,15 @@ class UserLogin(BaseModel):
         return _check_password_bytes(v)
 
 
-class CustomerOut(BaseModel):
-    """Customer info associated with a user (from CSV/DB)."""
-
-    id: int
-    firstname: str
-    lastname: str
-    email: Optional[str] = None
-    phoneno: Optional[str] = None
-
-    class Config:
-        from_attributes = True
-
-
 class UserOut(BaseModel):
-    """User in API responses (no password)."""
+    """User in API responses (no password).
+    customer_id is the UUID string from the business `users` table.
+    """
 
     id: int
     email: str
-    name: Optional[str]
-    customer_id: Optional[int] = None
-    customer: Optional[CustomerOut] = None
+    name: Optional[str] = None
+    customer_id: Optional[str] = None   # UUID from users.id in business DB
 
     class Config:
         from_attributes = True

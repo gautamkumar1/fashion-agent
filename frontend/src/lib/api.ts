@@ -370,14 +370,7 @@ export interface TokenResponse {
     id: number
     email: string
     name: string | null
-    customer_id?: number | null
-    customer?: {
-      id: number
-      firstname: string
-      lastname: string
-      email?: string | null
-      phoneno?: string | null
-    } | null
+    customer_id?: string | null
   }
 }
 

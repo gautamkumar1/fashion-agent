@@ -109,15 +109,15 @@ def _normalize_name(value: str) -> str:
 
 
 async def _resolve_customer_by_name(prisma: Prisma, raw_name: str):
-    """Resolve customer by full name or email from customer table."""
+    """Resolve customer by full name or email from the business users table."""
     needle = _normalize_name(raw_name)
     if not needle:
         return None
 
-    customers = await prisma.customer.find_many()
+    customers = await prisma.users.find_many()
     matches = []
     for customer in customers:
-        full_name = _normalize_name(f"{customer.firstname} {customer.lastname}")
+        full_name = _normalize_name(f"{customer.first_name or ''} {customer.last_name or ''}")
         email = _normalize_name(getattr(customer, "email", "") or "")
         if needle == full_name or (email and needle == email):
             matches.append(customer)
@@ -284,8 +284,8 @@ async def post_chat(
     try:
         customer_id = current_user.customer_id if current_user else None
         customer_name = None
-        if current_user and current_user.customer:
-            customer_name = f"{current_user.customer.firstname} {current_user.customer.lastname}".strip()
+        if current_user and current_user.name:
+            customer_name = current_user.name.strip()
 
         selected_customer_name = (body.selected_customer_name or "").strip()
         if selected_customer_name and current_user:
@@ -293,9 +293,9 @@ async def post_chat(
             if not selected_customer:
                 raise HTTPException(status_code=404, detail="Selected customer was not found.")
 
-            selected_customer_id = int(selected_customer.id)
-            selected_display_name = f"{selected_customer.firstname} {selected_customer.lastname}".strip()
-            if customer_id is not None and int(customer_id) != selected_customer_id:
+            selected_customer_id = str(selected_customer.id)
+            selected_display_name = f"{selected_customer.first_name or ''} {selected_customer.last_name or ''}".strip()
+            if customer_id is not None and customer_id != selected_customer_id:
                 raise HTTPException(
                     status_code=403,
                     detail="You can only access your own customer data.",

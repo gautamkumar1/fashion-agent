@@ -88,7 +88,7 @@ async def create_learning_exclusion_audit(
     session_id: str,
     message_id: Optional[str],
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     exclusion_reason_code: str,
     policy_reason_code: Optional[str],
     content: str,

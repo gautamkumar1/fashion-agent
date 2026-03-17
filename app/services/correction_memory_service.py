@@ -29,7 +29,7 @@ async def create_correction_memory(
     message_id: Optional[str],
     source_feedback_id: Optional[str],
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     instruction_text: str,
     memory_scope: str,
     consent_long_term: bool,
@@ -87,7 +87,7 @@ async def load_correction_hints(
     *,
     session_id: str,
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     max_items: int = 8,
 ) -> list[str]:
     """Load active session + long-term corrections for prompt-time guidance."""
@@ -128,7 +128,7 @@ async def load_correction_hints(
           AND "consent_long_term" = true
           AND (
             ($1::integer IS NOT NULL AND "user_id" = $1)
-            OR ($2::integer IS NOT NULL AND "customer_id" = $2)
+            OR ($2::text IS NOT NULL AND "customer_id" = $2)
           )
         ORDER BY "created_at" DESC
         LIMIT 8

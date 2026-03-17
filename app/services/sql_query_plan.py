@@ -617,7 +617,7 @@ def _has_filter(plan: QueryPlan, *, table_ref: str, column: str, operator: str, 
 def inject_mandatory_scope(
     plan: QueryPlan,
     *,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     user_id: Optional[int],
 ) -> QueryPlan:
     scoped = plan.model_copy(deep=True)
@@ -674,18 +674,18 @@ def inject_mandatory_scope(
             raise QueryPlanError("Missing customer scope")
         ticket_ref = alias_map.get("ticket", "t")
         if not _has_filter(scoped, table_ref=ticket_ref, column="customer_id",
-                           operator="=", value=int(customer_id)):
+                           operator="=", value=customer_id):
             scoped.filters.append(
                 FilterSpec(table=ticket_ref, column="customer_id",
-                           operator="=", value=int(customer_id))
+                           operator="=", value=customer_id)
             )
             logger.info("SCOPE INJECTED | ticket.customer_id = %d", customer_id)
 
     # Customer & User scoping
     if "customer" in tables and customer_id is not None:
         cust_ref = alias_map.get("customer", "customer")
-        if not _has_filter(scoped, table_ref=cust_ref, column="id", operator="=", value=int(customer_id)):
-            scoped.filters.append(FilterSpec(table=cust_ref, column="id", operator="=", value=int(customer_id)))
+        if not _has_filter(scoped, table_ref=cust_ref, column="id", operator="=", value=customer_id):
+            scoped.filters.append(FilterSpec(table=cust_ref, column="id", operator="=", value=customer_id))
 
     if "user" in tables and user_id is not None:
         user_ref = alias_map.get("user", "user")

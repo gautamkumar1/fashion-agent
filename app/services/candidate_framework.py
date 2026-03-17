@@ -31,7 +31,7 @@ class CandidateContext:
     policy_allow: bool
     policy_reason_code: Optional[str] = None
     user_id: Optional[int] = None
-    customer_id: Optional[int] = None
+    customer_id: Optional[str] = None
 
 
 def normalize_signals(signals: dict[str, float]) -> dict[str, float]:

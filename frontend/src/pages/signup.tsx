@@ -27,7 +27,6 @@ export function SignupPage() {
           email: data.user.email,
           name: data.user.name,
           customer_id: data.user.customer_id ?? null,
-          customer: data.user.customer ?? null,
         })
         navigate('/', { replace: true })
       } catch (err) {

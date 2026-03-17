@@ -24,19 +24,26 @@ logger = logging.getLogger(__name__)
 # Prompts
 # ---------------------------------------------------------------------------
 
-SQL_GENERATION_PROMPT = """You are a PostgreSQL expert for a retail database. Generate a SELECT query based on the user's question.
+SQL_GENERATION_PROMPT = """You are a PostgreSQL expert for the Onliest fashion platform. Generate a SELECT query based on the user's question.
 
 === CRITICAL RULES ===
 1. ONLY generate SELECT queries (no INSERT, UPDATE, DELETE, DROP, etc.)
-2. ALWAYS filter by customer_id = {customer_id} in the WHERE clause
+2. ALWAYS filter by user_id = '{user_id}' in the WHERE clause (UUID string — must be quoted)
 3. Use these table aliases:
-   - ticket AS t (base table for orders)
-   - ticket_item AS ti (for product details in orders)
-   - product AS p (for product info; has product_name, brand_id, type_id — no brand_name, no category_id)
-   - brand AS b (for brand names; has brand_name — join when user asks for brand)
-   - type AS ty (product type; has type_name, category_id — join p.type_id = ty.id for category)
-   - category AS cat (has category_name — join via type: ty.category_id = cat.id)
-   - customer AS c (only if explicitly asked; has firstname, lastname — no customer_name)
+   - orders AS o          (base table for all order queries)
+   - order_designs AS od  (line items per order; has product_name_snapshot, amount_paid, design_type)
+   - on_ref_product_tbl AS p  (product catalogue; join od.product_id = p.id)
+   - cart_items AS ci     (current cart)
+   - tickets AS t         (support tickets)
+   - ticket_resolutions AS tr  (resolution details)
+   - gift_cards AS g      (gift cards purchased by user)
+   - gift_card_transactions AS gct  (gift card usage)
+   - designer_bookings AS db  (consultation bookings)
+   - designer_profiles AS dp  (designer info)
+   - saved_designs AS sd  (saved/wishlisted designs)
+   - notifications AS n   (notifications)
+   - loyalty_received AS lr  (loyalty reward payments)
+   - on_user_cards AS uc  (saved credit/debit cards)
 
 === SCHEMA ===
 {schema_context}
@@ -44,27 +51,40 @@ SQL_GENERATION_PROMPT = """You are a PostgreSQL expert for a retail database. Ge
 === EXAMPLES ===
 
 User: "Show me my recent orders"
-SQL: SELECT t.id, t.timeplaced, t.total_order FROM ticket t WHERE t.customer_id = {customer_id} ORDER BY t.timeplaced DESC LIMIT 10;
+SQL: SELECT o.order_number, o.order_date, o.order_stage FROM orders o WHERE o.user_id = '{user_id}' ORDER BY o.order_date DESC LIMIT 10;
 
 User: "What's my total spending?"
-SQL: SELECT SUM(t.total_order) as total_spent FROM ticket t WHERE t.customer_id = {customer_id};
+SQL: SELECT SUM(od.amount_paid) AS total_spent FROM orders o JOIN order_designs od ON o.id = od.order_id WHERE o.user_id = '{user_id}';
 
-User: "What products did I buy?"
-SQL: SELECT DISTINCT p.product_name FROM ticket t JOIN ticket_item ti ON t.id = ti.ticket_id JOIN product p ON ti.product_id = p.id WHERE t.customer_id = {customer_id} ORDER BY p.product_name LIMIT 20;
+User: "What did I buy?"
+SQL: SELECT od.product_name_snapshot, od.design_type, od.amount_paid, o.order_date FROM orders o JOIN order_designs od ON o.id = od.order_id WHERE o.user_id = '{user_id}' ORDER BY o.order_date DESC LIMIT 20;
 
-User: "What brands have I bought from?" / "Show my orders with brand names"
-SQL: SELECT DISTINCT b.brand_name FROM ticket t JOIN ticket_item ti ON t.id = ti.ticket_id JOIN product p ON ti.product_id = p.id JOIN brand b ON p.brand_id = b.id WHERE t.customer_id = {customer_id} ORDER BY b.brand_name;
+User: "What's in my cart?"
+SQL: SELECT ci.design_type, ci.quantity, ci.created_at FROM cart_items ci WHERE ci.user_id = '{user_id}';
 
-User: "Show my orders with product category"
-SQL: SELECT t.id, t.timeplaced, p.product_name, cat.category_name, ti.quantity FROM ticket t JOIN ticket_item ti ON t.id = ti.ticket_id JOIN product p ON ti.product_id = p.id JOIN type ty ON p.type_id = ty.id JOIN category cat ON ty.category_id = cat.id WHERE t.customer_id = {customer_id} ORDER BY t.timeplaced DESC LIMIT 10;
+User: "Show my support tickets"
+SQL: SELECT t.ticket_number, t.description, t.status, t.priority, t.created_at FROM tickets t WHERE t.user_id = '{user_id}' ORDER BY t.created_at DESC;
+
+User: "Show my gift cards"
+SQL: SELECT g.voucher_code, g.amount, g.current_balance, g.status, g.expiry_date FROM gift_cards g WHERE g.purchaser_user_id = '{user_id}';
+
+User: "Show my designer bookings"
+SQL: SELECT db.booking_date, db.start_time, db.end_time, db.status, db.price_amount FROM designer_bookings db WHERE db.user_id = '{user_id}' ORDER BY db.booking_date DESC;
+
+User: "Show my unread notifications"
+SQL: SELECT n.title, n.message, n.created_at FROM notifications n WHERE n.user_id = '{user_id}' AND n.is_read = false ORDER BY n.created_at DESC LIMIT 10;
+
+User: "Show my loyalty rewards"
+SQL: SELECT lr.payment_date, lr.design_type, lr.loyalty_amount FROM loyalty_received lr WHERE lr.user_id = '{user_id}' ORDER BY lr.payment_date DESC;
 
 === IMPORTANT ===
 - Return ONLY the SQL query, nothing else
 - Always end with semicolon
-- Use customer_id = {customer_id} (literal value, not placeholder)
-- Brand name: use brand table (b.brand_name), never p.brand_name (product has only brand_id)
-- Customer name: use c.firstname and c.lastname (e.g. c.firstname || ' ' || c.lastname), never c.customer_name
-- Product category: product has type_id only (no category_id); join type ty ON p.type_id = ty.id, then category cat ON ty.category_id = cat.id; use cat.category_name
+- user_id is a UUID — always quote it: user_id = '{user_id}'
+- For order amounts/spending: always JOIN orders → order_designs and use SUM(od.amount_paid)
+- gift_cards uses purchaser_user_id (not user_id) for scoping
+- order_stage values: 'pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'
+- ONLY use column names that appear in the SCHEMA above. NEVER invent columns like total_order, total_amount, total_price — these do NOT exist. For order totals use SUM(od.amount_paid).
 - Keep it simple and readable
 
 User question: {question}
@@ -119,9 +139,9 @@ def _is_safe_select_query(sql: str) -> bool:
         logger.warning("SQL rejected: missing WHERE clause")
         return False
     
-    # Must reference customer_id in WHERE
-    if "CUSTOMER_ID" not in sql_normalized:
-        logger.warning("SQL rejected: missing customer_id filter")
+    # Must reference user_id in WHERE (UUID-based scoping)
+    if "USER_ID" not in sql_normalized:
+        logger.warning("SQL rejected: missing user_id filter")
         return False
     
     return True
@@ -148,17 +168,17 @@ def _extract_sql(llm_response: str) -> str:
 async def _execute_sql(
     database_url: str,
     sql: str,
-    customer_id: int,
-    user_id: Optional[int],
+    user_id: str,
+    chatbot_user_id: Optional[int],
 ) -> list[dict[str, Any]]:
     """Execute SQL with RLS context."""
     conn = await asyncpg.connect(database_url)
     try:
         async with conn.transaction():
-            await conn.execute("SELECT set_config('app.customer_id', $1, true)", str(customer_id))
+            await conn.execute("SELECT set_config('app.user_id', $1, true)", str(user_id))
             await conn.execute(
-                "SELECT set_config('app.user_id', $1, true)",
-                str(int(user_id)) if user_id is not None else "",
+                "SELECT set_config('app.chatbot_user_id', $1, true)",
+                str(chatbot_user_id) if chatbot_user_id is not None else "",
             )
             rows = await conn.fetch(sql)
             return [dict(r) for r in rows]
@@ -179,8 +199,8 @@ async def run_sql_agent(
     message: str,
     settings: Settings,
     qdrant: QdrantClient,
-    customer_id: int,
-    user_id: Optional[int],
+    customer_id: str,        # UUID from users.id in business DB
+    user_id: Optional[int],  # chatbot_user.id (internal auth)
     customer_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """
@@ -189,7 +209,7 @@ async def run_sql_agent(
     """
     start_time = time_module.perf_counter()
     logger.info(
-        "SQL Agent | Starting request | message=%r | customer_id=%s",
+        "SQL Agent | Starting request | message=%r | user_id=%s",
         message,
         customer_id,
     )
@@ -223,7 +243,7 @@ async def run_sql_agent(
             
             prompt = SQL_GENERATION_PROMPT.format(
                 schema_context=schema_context,
-                customer_id=customer_id,
+                user_id=customer_id,
                 question=message,
             )
             messages = _build_messages(prompt, message)
@@ -255,7 +275,7 @@ async def run_sql_agent(
     # Step 3: Execute SQL
     exec_start = time_module.perf_counter()
     try:
-        rows = await _execute_sql(settings.DATABASE_URL, sql, customer_id, user_id)
+        rows = await _execute_sql(settings.DATABASE_URL, sql, customer_id, user_id)  # customer_id = UUID
         execution_time_ms = (time_module.perf_counter() - exec_start) * 1000
         logger.info("Simple SQL Agent | Query executed: %d rows in %.2fms", len(rows), execution_time_ms)
     except Exception as e:

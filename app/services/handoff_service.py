@@ -15,7 +15,7 @@ async def enqueue_handoff(
     session_id: str,
     message_id: Optional[str],
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     reason_code: str,
     notes: Optional[str],
     priority: str = "MEDIUM",
@@ -67,7 +67,7 @@ async def increment_session_handoff_clicks(
     *,
     session_id: str,
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
 ) -> None:
     """Increment handoff click counters used by adaptation and quality scoring."""
     await prisma.execute_raw(

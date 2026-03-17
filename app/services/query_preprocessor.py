@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 
-def preprocess_query_for_sql(query: str, customer_id: int) -> dict[str, Any]:
+def preprocess_query_for_sql(query: str, customer_id: str) -> dict[str, Any]:
     """
     Detect if query contains numeric IDs that might confuse the LLM.
     Returns enriched context with explicit instructions so the LLM does NOT

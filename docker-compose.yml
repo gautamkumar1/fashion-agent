@@ -20,31 +20,16 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
-      DATABASE_URL: postgresql://ai-fashion:ai-fashion@postgres:5432/ai-fashiondb
+      # DATABASE_URL comes from .env (external PostgreSQL at 35.154.50.69:9098)
       QDRANT_HOST: qdrant
       QDRANT_PORT: "6333"
       EMBEDDING_URL: http://host.docker.internal:8001/embed
       LLAMA_URL: http://host.docker.internal:8001/chat
       VIBEVOICE_URL: http://host.docker.internal:3000
-      # CORS: allow both so it works whether user opens http://localhost:5173 or http://127.0.0.1:5173
       CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173"
     depends_on:
-      - postgres
       - qdrant
     restart: unless-stopped
-
-  postgres:
-    image: postgres:16
-    container_name: ai-fashion-postgres_db
-    environment:
-      POSTGRES_USER: ai-fashion
-      POSTGRES_PASSWORD: ai-fashion
-      POSTGRES_DB: ai-fashiondb
-    ports:
-      - "5438:5432"
-    volumes:
-      - ai-fashion-postgres_data:/var/lib/postgresql/data
-    restart: always
 
   qdrant:
     image: qdrant/qdrant:latest
@@ -70,5 +55,4 @@ services:
       restart: unless-stopped
 
 volumes:
-  ai-fashion-postgres_data:
   ai-fashion-qdrant_data:

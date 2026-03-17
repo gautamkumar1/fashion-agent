@@ -66,7 +66,7 @@ async def post_sql_agent(
         if not selected_customer:
             raise HTTPException(status_code=404, detail="Selected customer was not found.")
         selected_customer_id = int(selected_customer.id)
-        if customer_id is not None and int(customer_id) != selected_customer_id:
+        if customer_id is not None and customer_id != selected_customer_id:
             raise HTTPException(
                 status_code=403,
                 detail="You can only access your own customer data.",

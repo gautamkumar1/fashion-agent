@@ -1,52 +1,83 @@
-"""Extract curated DDL-style schema + strong customer scoping for LLM SQL generation."""
+"""Extract curated DDL-style schema + strong user scoping for LLM SQL generation."""
 
 import re
 from pathlib import Path
 
 # ================== WHITELIST - ONLY THESE TABLES ARE VISIBLE TO CUSTOMER BOT ==================
 ALLOWED_MODELS = {
-    "Category", "Type", "Size", "Color", "Gender", "Brand",
-    "CcpaymentType", "CcpaymentState", "CcentryMethod",
-    "Customer", "Employee",
-    "Ccpayment", "CcpaymentCard",
-    "Product", "Ticket", "TicketItem",
-    "User",
+    # Core user & orders
+    "users",
+    "orders",
+    "order_designs",
+    "on_ref_product_tbl",
+    # Cart
+    "cart_items",
+    # Address
+    "user_addresses",
+    # Support
+    "tickets",
+    "ticket_resolutions",
+    # Notifications
+    "notifications",
+    # Payments & Gift
+    "gift_cards",
+    "gift_card_transactions",
+    "on_user_cards",
+    "on_user_digital_payments",
+    # Designer & Bookings
+    "designer_profiles",
+    "designer_bookings",
+    # Wishlist / Saved
+    "saved_designs",
+    "favorite_designs",
+    # Loyalty
+    "loyalty_received",
 }
 
-# Relations (used dynamically)
+# Relations used for JOIN guidance (from_table, from_col, to_table, to_col)
 JOIN_RELATIONS: list[tuple[str, str, str, str]] = [
-    ("type", "category_id", "category", "id"),
-    ("product", "type_id", "type", "id"),
-    ("product", "size_code", "size", "code"),
-    ("product", "color_code", "color", "code"),
-    ("product", "brand_id", "brand", "id"),
-    ("product", "gender_id", "gender", "id"),
-    ("ticket", "employee_id", "employee", "id"),
-    ("ticket", "customer_id", "customer", "id"),
-    ("ticket", "ccpayment_id", "ccpayment", "id"),
-    ("ticket_item", "ticket_id", "ticket", "id"),
-    ("ticket_item", "product_id", "product", "id"),
-    ("ccpayment", "ccpayment_state", "ccpayment_state", "code"),
-    ("ccpayment_card", "ccpayment_id", "ccpayment", "id"),
-    ("ccpayment_card", "payment_type", "ccpayment_type", "code"),
-    ("ccpayment_card", "ccentry_method", "ccentry_method", "code"),
+    ("orders",                  "user_id",              "users",                "id"),
+    ("order_designs",           "order_id",             "orders",               "id"),
+    ("order_designs",           "product_id",           "on_ref_product_tbl",   "id"),
+    ("cart_items",              "user_id",              "users",                "id"),
+    ("cart_items",              "product_id",           "on_ref_product_tbl",   "id"),
+    ("user_addresses",          "user_id",              "users",                "id"),
+    ("orders",                  "delivery_address_id",  "user_addresses",       "id"),
+    ("tickets",                 "user_id",              "users",                "id"),
+    ("tickets",                 "order_id",             "orders",               "id"),
+    ("ticket_resolutions",      "ticket_id",            "tickets",              "id"),
+    ("gift_cards",              "purchaser_user_id",    "users",                "id"),
+    ("gift_card_transactions",  "gift_card_id",         "gift_cards",           "id"),
+    ("gift_card_transactions",  "order_id",             "orders",               "id"),
+    ("designer_bookings",       "user_id",              "users",                "id"),
+    ("designer_profiles",       "user_id",              "users",                "id"),
+    ("saved_designs",           "user_id",              "users",                "id"),
+    ("favorite_designs",        "user_id",              "users",                "id"),
+    ("loyalty_received",        "user_id",              "users",                "id"),
+    ("on_user_cards",           "user_id",              "users",                "id"),
+    ("on_user_digital_payments","user_id",              "users",                "id"),
+    ("notifications",           "user_id",              "users",                "id"),
 ]
+
 
 def get_schema_path() -> Path:
     return Path(__file__).resolve().parent.parent.parent / "prisma" / "schema.prisma"
 
+
 def _prisma_to_sql_type(pt: str) -> str:
     m = {
-        "Int": "INT",
-        "BigInt": "BIGINT",
-        "String": "VARCHAR/TEXT",
-        "Boolean": "BOOLEAN",
+        "Int":      "INT",
+        "BigInt":   "BIGINT",
+        "String":   "VARCHAR/TEXT",
+        "Boolean":  "BOOLEAN",
         "DateTime": "TIMESTAMP",
-        "Decimal": "NUMERIC(18,5)",   # Critical for SUM/aggregates
-        "Float": "FLOAT",
+        "Decimal":  "NUMERIC(12,2)",
+        "Float":    "FLOAT",
+        "Json":     "JSONB",
     }
     base = pt.replace("?", "").replace("[]", "")
     return m.get(base, base.upper())
+
 
 def load_schema_context() -> str:
     path = get_schema_path()
@@ -78,16 +109,16 @@ def load_schema_context() -> str:
             if "relation" in extra.lower() or field_type.endswith("[]"):
                 continue
 
-            map_match = re.search(r'@map\s*\(\s*["\']([^"\']+)["\']\s*\)', extra)
+            map_m = re.search(r'@map\s*\(\s*["\']([^"\']+)["\']\s*\)', extra)
             col_name = (
-                map_match.group(1)
-                if map_match
+                map_m.group(1)
+                if map_m
                 else re.sub(r'(?<!^)(?=[A-Z])', '_', field_name).lower()
             )
 
             sql_type = _prisma_to_sql_type(field_type)
             col_str = f"{col_name} ({sql_type})"
-            if "@id" in extra or (field_name.lower() == "id" and "Int" in field_type):
+            if "@id" in extra or field_name.lower() == "id":
                 col_str += " [PK]"
             columns.append(col_str)
 
@@ -99,15 +130,16 @@ def load_schema_context() -> str:
         + "\n\n"
         + _format_dynamic_relations()
         + "\n\n"
-        + _format_customer_scoping()
+        + _format_user_scoping()
         + "\n\n"
         + _format_examples()
         + "\n\n"
         + _format_time_guidance()
     )
 
+
 def _format_ddl(models):
-    lines = ["PostgreSQL schema (customer chatbot only):", ""]
+    lines = ["PostgreSQL schema (customer chatbot — Onliest platform):", ""]
     for m in models:
         lines.append(f"CREATE TABLE {m['table']} (")
         lines.extend(f"  {col}," for col in m["columns"])
@@ -116,217 +148,226 @@ def _format_ddl(models):
         lines.append("")
     return "\n".join(lines).strip()
 
+
 def _format_dynamic_relations():
     lines = ["Relationships (use these JOINs):"]
     for ft, fc, tt, tc in JOIN_RELATIONS:
         lines.append(f"- {ft}.{fc} → {tt}.{tc}")
     lines.append("")
-    lines.append("IMPORTANT: For questions like 'products I bought', 'my orders', 'what I purchased' →")
-    lines.append("ALWAYS start from ticket table and JOIN through ticket_item → product.")
+    lines.append("IMPORTANT: For questions about 'my orders', 'what I bought', 'my purchases' →")
+    lines.append("ALWAYS start from orders table and JOIN through order_designs → on_ref_product_tbl.")
     return "\n".join(lines)
 
-def _format_customer_scoping():
-    return """CRITICAL CUSTOMER SCOPING RULES (NEVER VIOLATE):
-This is a customer-facing chatbot. EVERY query MUST be scoped to the current customer using the EXACT literal integer from scope_rules.
+
+def _format_user_scoping():
+    return """CRITICAL USER SCOPING RULES (NEVER VIOLATE):
+This is a customer-facing chatbot. EVERY query MUST be scoped to the current user using the EXACT UUID string from scope_rules.
 
 Required filters:
-- ticket.customer_id = <literal integer>
-- ticket_item → must JOIN ticket → apply customer_id filter
-- customer.id = <literal integer>
+- orders.user_id = '<user_uuid>'
+- cart_items.user_id = '<user_uuid>'
+- tickets.user_id = '<user_uuid>'
+- gift_cards.purchaser_user_id = '<user_uuid>'
+- designer_bookings.user_id = '<user_uuid>'
+- saved_designs.user_id = '<user_uuid>'
+- notifications.user_id = '<user_uuid>'
+- loyalty_received.user_id = '<user_uuid>'
+- on_user_cards.user_id = '<user_uuid>'
 
-"my orders", "what did I buy?", "how much have I spent?", "recent purchases" → 
-base_table MUST be "ticket" + customer_id filter on ticket.customer_id."""
+"my orders", "what did I buy?", "my purchases", "my spending" →
+base_table MUST be "orders" + filter on orders.user_id = '<user_uuid>'."""
+
 
 def _format_examples():
-    return """Example query patterns (use literal values from scope_rules + JSON plan format):
+    return """Example query patterns (replace <user_uuid> with literal UUID from scope_rules):
 
-1. Pure count: "How many orders do I have?"
-   {
-     "base_table": "ticket",
-     "base_alias": "t",
-     "select": [],
-     "aggregates": [{"func": "count", "table": "t", "column": "*"}],
-     "filters": [{"table": "t", "column": "customer_id", "operator": "=", "value": 123}]
-   }
+1. Recent orders:
+SELECT o.id, o.order_number, o.order_date, o.order_stage
+FROM orders o
+WHERE o.user_id = '<user_uuid>'
+ORDER BY o.order_date DESC LIMIT 10;
 
-2. Pure sum: "How much have I spent in total?"
-   {
-     "base_table": "ticket",
-     "base_alias": "t",
-     "select": [],
-     "aggregates": [{"func": "sum", "table": "t", "column": "total_order"}],
-     "filters": [{"table": "t", "column": "customer_id", "operator": "=", "value": 123}]
-   }
+2. Total spending:
+SELECT SUM(od.amount_paid) AS total_spent
+FROM orders o
+JOIN order_designs od ON o.id = od.order_id
+WHERE o.user_id = '<user_uuid>';
 
-3. Recent orders:
-   {
-     "base_table": "ticket",
-     "base_alias": "t",
-     "select": [{"table": "t", "column": "id"}, {"table": "t", "column": "timeplaced"}, {"table": "t", "column": "total_order"}],
-     "filters": [{"table": "t", "column": "customer_id", "operator": "=", "value": 123}],
-     "order_by": [{"table": "t", "column": "timeplaced", "direction": "desc"}],
-     "limit": 10
-   }
+3. Products I ordered:
+SELECT od.product_name_snapshot, od.design_type, od.amount_paid, o.order_date
+FROM orders o
+JOIN order_designs od ON o.id = od.order_id
+WHERE o.user_id = '<user_uuid>'
+ORDER BY o.order_date DESC LIMIT 20;
 
-4. Products purchased (with joins):
-   {
-     "base_table": "ticket",
-     "base_alias": "t",
-     "select": [{"table": "p", "column": "product_name"}, {"table": "ti", "column": "quantity"}, {"table": "ti", "column": "price"}],
-     "joins": [
-       {"table": "ticket_item", "alias": "ti", "join_type": "inner", "on": [{"left_table": "t", "left_column": "id", "right_table": "ti", "right_column": "ticket_id"}]},
-       {"table": "product", "alias": "p", "join_type": "inner", "on": [{"left_table": "ti", "left_column": "product_id", "right_table": "p", "right_column": "id"}]}
-     ],
-     "filters": [{"table": "t", "column": "customer_id", "operator": "=", "value": 123}],
-     "limit": 10
-   }
+4. My support tickets:
+SELECT t.ticket_number, t.description, t.status, t.priority, t.created_at
+FROM tickets t
+WHERE t.user_id = '<user_uuid>'
+ORDER BY t.created_at DESC;
 
-CRITICAL - Aggregate queries (how many, total, sum, count):
-- ALWAYS include "base_alias" (e.g. "t" for ticket, "ti" for ticket_item)
-- For ANY "how many", "total", "sum", "count" → select MUST be empty array []
-- Never mix select columns with simple aggregates (count/sum/avg) in the same plan
-- Always include "table" in each aggregate and filter (e.g. "t" for ticket)
+5. My cart items:
+SELECT ci.design_type, ci.quantity, ci.created_at
+FROM cart_items ci
+WHERE ci.user_id = '<user_uuid>';
 
-BAD:  {"base_table": "ticket", "select": [{"table": "t", "column": "total_order"}], "aggregates": [{"func": "sum", "table": "t", "column": "total_order"}]}
-GOOD: {"base_table": "ticket", "base_alias": "t", "select": [], "aggregates": [{"func": "sum", "table": "t", "column": "total_order", "alias": "total_spent"}], "filters": [{"table": "t", "column": "customer_id", "operator": "=", "value": 123}]}"""
+6. My gift cards:
+SELECT g.voucher_code, g.amount, g.current_balance, g.status, g.expiry_date
+FROM gift_cards g
+WHERE g.purchaser_user_id = '<user_uuid>';
+
+7. My designer bookings:
+SELECT db.booking_date, db.start_time, db.end_time, db.status, db.price_amount
+FROM designer_bookings db
+WHERE db.user_id = '<user_uuid>'
+ORDER BY db.booking_date DESC;
+
+8. My saved designs:
+SELECT sd.design_type, sd.name, sd.notes, sd.created_at
+FROM saved_designs sd
+WHERE sd.user_id = '<user_uuid>';
+
+9. My loyalty rewards:
+SELECT lr.payment_date, lr.design_type, lr.loyalty_amount, lr.bank_name
+FROM loyalty_received lr
+WHERE lr.user_id = '<user_uuid>'
+ORDER BY lr.payment_date DESC;
+
+10. My notifications (unread):
+SELECT n.title, n.message, n.created_at
+FROM notifications n
+WHERE n.user_id = '<user_uuid>' AND n.is_read = false
+ORDER BY n.created_at DESC LIMIT 10;
+
+CRITICAL RULES:
+- user_id is a UUID string — always quote it: user_id = '<user_uuid>'
+- NEVER use user_id without quotes
+- For spending/amounts, always JOIN orders → order_designs and SUM(od.amount_paid)
+- order_stage values: 'pending', 'confirmed', 'processing', 'shipped', 'delivered', 'cancelled'
+- ticket status values: 'open', 'in_progress', 'resolved', 'closed'"""
+
 
 def _format_time_guidance():
-    return """TIME & GROUPING GUIDANCE (current UTC date: 2026-02-25)
-Use these exact patterns:
+    return """TIME & DATE GUIDANCE (current date: 2026-03-17):
 
-- Last month: timeplaced >= '2026-01-26'
-- This year: timeplaced >= '2026-01-01'
-- Per month: group_by: ["date_trunc('month', t.timeplaced)"]
-- Last 30 days: timeplaced >= '2026-01-26'
+- Last 30 days:  order_date >= '2026-02-15'
+- This month:    order_date >= '2026-03-01'
+- This year:     order_date >= '2026-01-01'
+- Last month:    order_date BETWEEN '2026-02-01' AND '2026-02-28'
+- Per month:     DATE_TRUNC('month', o.order_date)
 
-Always use literal dates based on 2026-02-25. Never use placeholders."""
+Always use literal dates. Never use NOW() or CURRENT_DATE in generated SQL."""
+
 
 def _fallback_schema() -> str:
     """Static fallback if prisma/schema.prisma cannot be read."""
-    return """PostgreSQL schema (customer chatbot only):
+    return """PostgreSQL schema (Onliest customer chatbot):
 
-CREATE TABLE category (
-  id (INT) [PK],
-  category_name (VARCHAR/TEXT)
-);
-
-CREATE TABLE type (
-  id (INT) [PK],
-  type_name (VARCHAR/TEXT),
-  category_id (INT)
-);
-
-CREATE TABLE size (
-  code (VARCHAR/TEXT) [PK],
-  description (VARCHAR/TEXT)
-);
-
-CREATE TABLE color (
-  code (VARCHAR/TEXT) [PK],
-  color_name (VARCHAR/TEXT)
-);
-
-CREATE TABLE gender (
-  id (INT) [PK],
-  gender_name (VARCHAR/TEXT)
-);
-
-CREATE TABLE brand (
-  id (INT) [PK],
-  brand_name (VARCHAR/TEXT)
-);
-
-CREATE TABLE customer (
-  id (INT) [PK],
-  firstname (VARCHAR/TEXT),
-  lastname (VARCHAR/TEXT),
-  dob (TIMESTAMP),
+CREATE TABLE users (
+  id (VARCHAR/TEXT) [PK],
+  first_name (VARCHAR/TEXT),
+  last_name (VARCHAR/TEXT),
   email (VARCHAR/TEXT),
-  phoneno (VARCHAR/TEXT)
+  phone_number (VARCHAR/TEXT),
+  role (VARCHAR/TEXT),
+  is_active (BOOLEAN),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE employee (
-  id (INT) [PK],
-  firstname (VARCHAR/TEXT),
-  lastname (VARCHAR/TEXT)
+CREATE TABLE orders (
+  id (VARCHAR/TEXT) [PK],
+  user_id (VARCHAR/TEXT),
+  order_number (VARCHAR/TEXT),
+  order_date (TIMESTAMP),
+  order_stage (VARCHAR/TEXT),
+  expected_delivery (TIMESTAMP),
+  delivery_recipient_name (VARCHAR/TEXT),
+  notes (VARCHAR/TEXT),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE ccpayment_type (
-  code (VARCHAR/TEXT) [PK],
-  name (VARCHAR/TEXT)
+CREATE TABLE order_designs (
+  id (VARCHAR/TEXT) [PK],
+  order_id (VARCHAR/TEXT),
+  design_type (VARCHAR/TEXT),
+  product_name_snapshot (VARCHAR/TEXT),
+  amount_paid (NUMERIC(12,2)),
+  notes (VARCHAR/TEXT),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE ccpayment_state (
-  code (VARCHAR/TEXT) [PK],
-  name (VARCHAR/TEXT)
+CREATE TABLE on_ref_product_tbl (
+  id (VARCHAR/TEXT) [PK],
+  name (VARCHAR/TEXT),
+  description (VARCHAR/TEXT),
+  category (VARCHAR/TEXT),
+  is_active (BOOLEAN)
 );
 
-CREATE TABLE ccentry_method (
-  code (VARCHAR/TEXT) [PK],
-  name (VARCHAR/TEXT)
+CREATE TABLE cart_items (
+  id (VARCHAR/TEXT) [PK],
+  user_id (VARCHAR/TEXT),
+  design_type (VARCHAR/TEXT),
+  quantity (INT),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE ccpayment (
-  id (BIGINT) [PK],
-  customer_id (INT),
-  amount (NUMERIC(18,5)),
-  time (TIMESTAMP),
-  ccpayment_state (VARCHAR/TEXT)
+CREATE TABLE tickets (
+  id (VARCHAR/TEXT) [PK],
+  ticket_number (VARCHAR/TEXT),
+  user_id (VARCHAR/TEXT),
+  order_id (VARCHAR/TEXT),
+  description (VARCHAR/TEXT),
+  status (VARCHAR/TEXT),
+  priority (VARCHAR/TEXT),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE ccpayment_card (
-  id (BIGINT) [PK],
-  ccpayment_id (BIGINT),
-  payment_type (VARCHAR/TEXT),
-  ccentry_method (VARCHAR/TEXT),
-  card_last4 (VARCHAR/TEXT)
+CREATE TABLE gift_cards (
+  id (VARCHAR/TEXT) [PK],
+  purchaser_user_id (VARCHAR/TEXT),
+  voucher_code (VARCHAR/TEXT),
+  amount (NUMERIC(12,2)),
+  current_balance (NUMERIC(12,2)),
+  status (VARCHAR/TEXT),
+  expiry_date (TIMESTAMP)
 );
 
-CREATE TABLE ticket (
-  id (BIGINT) [PK],
-  timeplaced (TIMESTAMP),
-  employee_id (INT),
-  customer_id (INT),
-  total_product (NUMERIC(18,5)),
-  total_tax (NUMERIC(18,5)),
-  total_order (NUMERIC(18,5)),
-  ccpayment_id (BIGINT)
+CREATE TABLE designer_bookings (
+  id (VARCHAR/TEXT) [PK],
+  user_id (VARCHAR/TEXT),
+  designer_id (VARCHAR/TEXT),
+  booking_date (TIMESTAMP),
+  status (VARCHAR/TEXT),
+  price_amount (NUMERIC(12,2))
 );
 
-CREATE TABLE ticket_item (
-  ticket_id (BIGINT),
-  numseq (INT),
-  product_id (INT),
-  quantity (NUMERIC(18,5)),
-  price (NUMERIC(18,5)),
-  tax_amount (NUMERIC(18,5)),
-  product_amount (NUMERIC(18,5))
+CREATE TABLE notifications (
+  id (VARCHAR/TEXT) [PK],
+  user_id (VARCHAR/TEXT),
+  title (VARCHAR/TEXT),
+  message (VARCHAR/TEXT),
+  is_read (BOOLEAN),
+  created_at (TIMESTAMP)
 );
 
-CREATE TABLE product (
-  id (INT) [PK],
-  type_id (INT),
-  size_code (VARCHAR/TEXT),
-  color_code (VARCHAR/TEXT),
-  product_name (VARCHAR/TEXT),
-  brand_id (INT),
-  gender_id (INT),
-  description (VARCHAR/TEXT)
-);
-
-CREATE TABLE "user" (
-  id (INT) [PK],
-  customer_id (INT)
+CREATE TABLE loyalty_received (
+  id (VARCHAR/TEXT) [PK],
+  user_id (VARCHAR/TEXT),
+  payment_date (TIMESTAMP),
+  loyalty_amount (NUMERIC(12,2)),
+  design_type (VARCHAR/TEXT)
 );
 
 Relationships (use these JOINs):
-- ticket.customer_id → customer.id
-- ticket_item.ticket_id → ticket.id
-- ticket_item.product_id → product.id
-- product.type_id → type.id
-- product.brand_id → brand.id
-- product.color_code → color.code
-- product.size_code → size.code
-- ticket.ccpayment_id → ccpayment.id
+- orders.user_id → users.id
+- order_designs.order_id → orders.id
+- cart_items.user_id → users.id
+- tickets.user_id → users.id
+- tickets.order_id → orders.id
+- gift_cards.purchaser_user_id → users.id
+- designer_bookings.user_id → users.id
+- notifications.user_id → users.id
+- loyalty_received.user_id → users.id
 
-CRITICAL: ALWAYS filter ticket.customer_id = <your customer_id> (literal integer)"""
+CRITICAL: ALWAYS filter by user_id = '<user_uuid>' (UUID string, must be quoted)"""

@@ -1058,7 +1058,7 @@ async def _execute_sql(
             )
             await conn.execute(
                 "SELECT set_config('app.customer_id', $1, true)",
-                "" if customer_id is None else str(int(customer_id)),
+                "" if customer_id is None else str(customer_id),
             )
             rows = await conn.fetch(sql)
             return [dict(r) for r in rows]
@@ -1125,7 +1125,7 @@ async def sql_node(
             message=message,
             settings=settings,
             qdrant=qdrant_client,
-            customer_id=int(customer_id),
+            customer_id=customer_id,
             user_id=user_id,
             customer_name=customer_name,
         )

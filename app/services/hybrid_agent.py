@@ -38,7 +38,7 @@ async def run(
     settings: Settings,
     vector_store: RAGVectorStore,
     conversation_history: Optional[List[dict]] = None,
-    customer_id: Optional[int] = None,
+    customer_id: Optional[str] = None,
     customer_name: Optional[str] = None,
     lang_pref: Optional[str] = None,
 ) -> str:
