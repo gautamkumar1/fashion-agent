@@ -24,8 +24,9 @@ COPY prisma prisma
 ENV HOME=/app
 RUN python -m prisma generate
 
-# Application code
+# Application code and artifacts (schema snapshot)
 COPY app app
+COPY artifacts artifacts
 
 # -----------------------------------------------------------------------------
 # Stage 2: Runtime — minimal image, non-root user
@@ -44,11 +45,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd --gid 1000 app \
     && useradd --uid 1000 --gid app --shell /bin/bash --create-home app
 
-# Copy venv, app, Prisma client, and Prisma query-engine cache (from HOME=.cache)
+# Copy venv, app, Prisma client, Prisma query-engine cache, and artifacts (schema snapshot)
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /app/app /app/app
 COPY --from=builder /app/prisma /app/prisma
 COPY --from=builder /app/.cache /app/.cache
+COPY --from=builder /app/artifacts /app/artifacts
 
 # Entrypoint runs migrations then execs CMD (so DB has tables on first deploy / VPS)
 COPY scripts/docker-entrypoint.sh /app/scripts/docker-entrypoint.sh

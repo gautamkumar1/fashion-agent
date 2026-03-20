@@ -28,6 +28,8 @@ from starlette.responses import JSONResponse
 from app.api.dependencies import get_prisma, get_qdrant
 from app.api.v1.router import api_router
 from app.core.config import get_settings
+from app.core.embeddings import close_embedding_http_client
+from app.core.llm import close_shared_chat_client
 from app.core.qdrant import create_qdrant_client
 from app.core.security import ALGORITHM
 from app.core.vector_store import (
@@ -35,6 +37,7 @@ from app.core.vector_store import (
     create_pinecone_vector_store,
 )
 from app.graph.graph import build_graph
+from app.services.sql_agent import close_db_pool
 
 logger = logging.getLogger(__name__)
 prisma = Prisma(auto_register=True)
@@ -63,6 +66,9 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
+            await close_db_pool()
+            await close_shared_chat_client()
+            await close_embedding_http_client()
             if prisma.is_connected():
                 await prisma.disconnect()
             qdrant.close()

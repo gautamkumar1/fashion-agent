@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import ollama
 from sentence_transformers import SentenceTransformer
 import asyncio
@@ -31,6 +31,12 @@ print("Embedding model loaded")
 class ChatRequest(BaseModel):
     message: str
     system_prompt: Optional[str] = None
+    temperature: float = 0.0
+    top_p: float = 0.0
+    top_k: int = 1
+    seed: int = 42
+    max_tokens: int = 256
+    stop: Optional[List[str]] = None
 
 
 class ChatResponse(BaseModel):
@@ -66,9 +72,24 @@ async def chat(req: ChatRequest):
 
         messages.append({"role": "user", "content": req.message})
 
-        response = ollama.chat(
-            model="llama3.1:8b",
-            messages=messages
+        options: Dict[str, Any] = {
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "top_k": req.top_k,
+            "seed": req.seed,
+            "num_predict": req.max_tokens,
+        }
+        if req.stop:
+            options["stop"] = req.stop
+
+        loop = asyncio.get_running_loop()
+        response = await loop.run_in_executor(
+            None,
+            lambda: ollama.chat(
+                model="llama3.1:8b",
+                messages=messages,
+                options=options,
+            ),
         )
 
         return ChatResponse(response=response["message"]["content"])

@@ -6,7 +6,9 @@ formats so you can adapt to your local server (llama.cpp, LiteLLM, Ollama, etc.)
 without changing the rest of the code.
 """
 
+import asyncio
 import logging
+import os
 from typing import Any, List, Optional
 
 import httpx
@@ -22,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 # Default timeout for chat completion
 CHAT_TIMEOUT = 60.0
+DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+_shared_client: Optional[httpx.AsyncClient] = None
+_shared_client_lock = asyncio.Lock()
 
 
 def _messages_to_llama_format(messages: list[dict[str, str]]) -> dict[str, str]:
@@ -48,11 +53,30 @@ def _messages_to_llama_format(messages: list[dict[str, str]]) -> dict[str, str]:
     return {"message": user_message, "system_prompt": system_prompt or "You are a helpful assistant."}
 
 
+async def _get_shared_client() -> httpx.AsyncClient:
+    global _shared_client
+    if _shared_client is None or _shared_client.is_closed:
+        async with _shared_client_lock:
+            if _shared_client is None or _shared_client.is_closed:
+                _shared_client = httpx.AsyncClient(timeout=CHAT_TIMEOUT)
+    return _shared_client
+
+
+async def close_shared_chat_client() -> None:
+    global _shared_client
+    if _shared_client is not None and not _shared_client.is_closed:
+        await _shared_client.aclose()
+    _shared_client = None
+
+
 async def chat(
     messages: list[dict[str, str]],
     url: str,
     temperature: float = 0.0,
     seed: int = 42,
+    timeout: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    stop: Optional[list[str]] = None,
 ) -> str:
     """Send messages to the chat endpoint and return the assistant reply as text.
 
@@ -61,11 +85,15 @@ async def chat(
         url: Full URL of the chat API (from settings.LLAMA_URL)
         temperature: Controls randomness (0.0 = deterministic, 1.0 = creative). Default 0.0 for SQL planning.
         seed: Random seed for reproducible sampling when temperature is 0. Default 42.
+        timeout: Optional per-request timeout override in seconds.
+        max_tokens: Optional maximum output tokens / generation budget.
 
     Returns:
         The assistant reply content as a string.
     """
-    is_openai = "/v1/chat/completions" in url or "openai" in url.lower()
+    normalized_url = (url or "").strip().lower()
+    is_openai = "/v1/chat/completions" in normalized_url or "openai" in normalized_url
+    is_ollama_chat = normalized_url.endswith("/api/chat") or "/api/chat?" in normalized_url
 
     # Fully deterministic when temperature is 0: top_p=0.0, seed for reproducibility
     top_p = 0.0 if temperature == 0.0 else 0.95
@@ -76,11 +104,28 @@ async def chat(
             "messages": messages,
             "model": "default",  # or your model name
             "temperature": temperature,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens or 2048,
             "top_p": top_p,
             "top_k": 1,
             "seed": seed,
         }
+        if stop:
+            payload["stop"] = stop
+    elif is_ollama_chat:
+        payload = {
+            "model": DEFAULT_OLLAMA_MODEL,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": 1,
+                "seed": seed,
+                "num_predict": max_tokens or 2048,
+            },
+        }
+        if stop:
+            payload["options"]["stop"] = stop
     else:
         # Llama-style / simple endpoint (llama.cpp server, etc.)
         payload = _messages_to_llama_format(messages)
@@ -88,11 +133,16 @@ async def chat(
         payload["top_p"] = top_p
         payload["top_k"] = 1
         payload["seed"] = seed
+        if max_tokens is not None:
+            # Our local AI server maps this to Ollama's num_predict.
+            payload["max_tokens"] = max_tokens
+        if stop:
+            payload["stop"] = stop
 
-    async with httpx.AsyncClient(timeout=CHAT_TIMEOUT) as client:
-        response = await client.post(url, json=payload)
-        response.raise_for_status()
-        data = response.json()
+    client = await _get_shared_client()
+    response = await client.post(url, json=payload, timeout=timeout or CHAT_TIMEOUT)
+    response.raise_for_status()
+    data = response.json()
 
     # OpenAI-style response parsing
     if "choices" in data and len(data["choices"]) > 0:
@@ -100,6 +150,12 @@ async def chat(
         content = msg.get("content") if isinstance(msg, dict) else None
         if content is not None:
             return content.strip() if isinstance(content, str) else str(content)
+
+    # Ollama /api/chat format
+    message = data.get("message")
+    if isinstance(message, dict) and message.get("content") is not None:
+        content = message["content"]
+        return content.strip() if isinstance(content, str) else str(content)
 
     # Simple format fallback
     for key in ("content", "message", "text", "response", "output"):

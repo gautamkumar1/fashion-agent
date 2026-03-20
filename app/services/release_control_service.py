@@ -11,9 +11,10 @@ from uuid import uuid4
 from prisma import Prisma
 
 from app.core.config import Settings
-from app.graph.nodes import RESULT_FORMATTING_PROMPT, SQL_PLAN_PROMPT, SYSTEM_PROMPT as INTENT_ROUTER_PROMPT
+from app.services.intent_router import SYSTEM_PROMPT as INTENT_ROUTER_PROMPT
 from app.services.policy_agent import POLICY_CLASSIFIER_PROMPT
 from app.services.policy_gate import UserState, evaluate_policy
+from app.services.sql_agent import RESULT_FORMATTING_PROMPT, SQL_GENERATION_PROMPT
 from app.services.wrqs_config import get_default_wrqs_config
 
 
@@ -179,7 +180,7 @@ async def snapshot_component_versions(
             "source": {},
         },
         "sql_prompt_bundle": {
-            "version_hash": _hash_text(SQL_PLAN_PROMPT + "\n---\n" + RESULT_FORMATTING_PROMPT),
+            "version_hash": _hash_text(SQL_GENERATION_PROMPT + "\n---\n" + RESULT_FORMATTING_PROMPT),
             "version_label": "sql-plan+format",
             "source": {},
         },

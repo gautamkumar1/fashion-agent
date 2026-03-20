@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     # LLM chat API (intent router, etc.)
     LLAMA_URL: str
+    OLLAMA_MODEL: str = "llama3.1:8b"
 
     # OpenAI (Realtime API for voice)
     OPENAI_API_KEY: str = ""

@@ -15,6 +15,8 @@ __pycache__
 .venv
 venv
 env
+ai-chatbot-env
+ai-server/ai-server-env
 .env
 .env.*
 !.env.example
@@ -40,6 +42,9 @@ node_modules
 .DS_Store
 *.sqlite
 *.db
+# artifacts excluded, but we need schema snapshot:
+artifacts/*
+!artifacts/schema_embedding_v2_snapshot.json
 
 # Docker
 Dockerfile*

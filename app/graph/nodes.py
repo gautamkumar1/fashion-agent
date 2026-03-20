@@ -32,21 +32,7 @@ from app.services.rag_grounding import (
     is_recommendation_prompt,
     should_fallback_for_grounding,
 )
-from app.services.query_preprocessor import preprocess_query_for_sql
-from app.services.schema_loader import load_schema_context
-from app.services.sql_query_plan import (
-    QueryPlanError,
-    build_sql_from_plan,
-    inject_mandatory_scope,
-    parse_query_plan,
-)
 from app.services.sql_agent import run_sql_agent
-from app.services.sql_validator import (
-    SqlValidationError,
-    enforce_customer_scope,
-    run_sql_firewall,
-    validate_and_prepare,
-)
 from app.services.wrqs_config import WRQSConfig, get_default_wrqs_config
 from app.services.wrqs_scoring import score_candidate, select_best_candidate
 from app.services.support_ticket_config import (
@@ -1002,77 +988,13 @@ async def rag_node(
 # SQL NODE
 # ---------------------------------------------------------------------
 
-SQL_PLAN_PROMPT = """You are a SQL planner. Create a safe JSON query plan for PostgreSQL.
-
-Schema:
-{schema}
-
-Return ONLY valid JSON matching this shape:
-{{
-  "base_table": "table_name",
-  "base_alias": "t",
-  "select": [{{"table": "t", "column": "col", "alias": "optional"}}],
-  "aggregates": [{{"func": "count|sum|avg|min|max", "table": "t", "column": "col_or_*", "alias": "optional", "distinct": false}}],
-  "joins": [{{"table": "other_table", "alias": "o", "join_type": "inner|left", "on": [{{"left_table":"t","left_column":"id","right_table":"o","right_column":"x_id"}}]}}],
-  "filters": [{{"table": "t", "column": "col", "operator": "=|!=|>|>=|<|<=|in|like|ilike", "value": "scalar_or_array"}}],
-  "group_by": [{{"table": "t", "column": "col"}}],
-  "order_by": [{{"table": "t", "column": "col", "direction": "asc|desc"}}],
-  "limit": 50
-}}
-
-Rules:
-- Plan ONLY a single SELECT query.
-- Never include restricted/global/cross-customer data.
-- Use joins when related names are requested.
-- Prefer customer-scoped account/order/purchase/ticket queries.
-
-Session scope requirements:
-{customer_scope_rules}
-
-User question: {question}
-"""
-
-RESULT_FORMATTING_PROMPT = """The user asked: "{question}"
-
-Query results (JSON):
-{results}
-
-Summarize these results in clear, natural language. Be concise, accurate, and user-friendly. If there are no rows, say so."""
-
-
-async def _execute_sql(
-    database_url: str,
-    sql: str,
-    *,
-    user_id: Optional[int],
-    customer_id: Optional[int],
-) -> list[dict[str, Any]]:
-    import asyncpg
-
-    conn = await asyncpg.connect(database_url)
-    try:
-        async with conn.transaction():
-            await conn.execute(
-                "SELECT set_config('app.user_id', $1, true)",
-                "" if user_id is None else str(int(user_id)),
-            )
-            await conn.execute(
-                "SELECT set_config('app.customer_id', $1, true)",
-                "" if customer_id is None else str(customer_id),
-            )
-            rows = await conn.fetch(sql)
-            return [dict(r) for r in rows]
-    finally:
-        await conn.close()
-
-
 async def sql_node(
     state: AgentState,
     *,
     settings: Settings,
     qdrant_client: QdrantClient,
 ) -> dict:
-    """SQL agent node: delegates to run_simple_sql_agent (LLM → SQL → Execute → Format)."""
+    """SQL agent node: thin wrapper around the shared text-to-SQL pipeline."""
     message = _last_user_message(state)
     logger.info("SQL AGENT | Incoming user query: %s", message)
 
@@ -1164,7 +1086,12 @@ async def sql_node(
         status="ok" if not had_error else "error",
         summary="Ran SQL agent (LLM → SQL → Execute → Format).",
         duration_ms=_duration_ms(simple_start),
-        details={"row_count": sql_metadata["row_count"]},
+        details={
+            "row_count": sql_metadata["row_count"],
+            "sql": result.get("sql"),
+            "execution_time_ms": metadata.get("execution_time_ms"),
+            "tables_used": metadata.get("schema_tables", []),
+        },
     )
     return {
         "messages": [AIMessage(content=content)],
