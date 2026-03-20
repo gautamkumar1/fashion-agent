@@ -260,16 +260,34 @@ async def support_ticket_router_node(state: AgentState, **kwargs: Any) -> dict:
         if isinstance(m, HumanMessage):
             last_user_content = m.content if isinstance(m.content, str) else str(m.content)
             break
+    
+    # Always clear any leftover create_request from previous turn to prevent duplicate tickets
+    incoming_create_request = state.get("support_ticket_create_request")
+    if incoming_create_request is not None:
+        logger.info(f"Support ticket router: Clearing leftover create_request: {incoming_create_request}")
+    # Use empty dict instead of None to explicitly mark as "no ticket to create"
+    result: dict[str, Any] = {"support_ticket_create_request": {}}
+    
     if support_ticket_flow:
-        return {"support_ticket_route": "support_ticket"}
+        result["support_ticket_route"] = "support_ticket"
+        return result
     if support_ticket_offer_sent and _is_affirmative(last_user_content):
-        return {
+        result.update({
             "support_ticket_route": "support_ticket",
             "support_ticket_flow": "verify",
             "support_ticket_offer_sent": False,
             "support_ticket_draft": {},
-        }
-    return {"support_ticket_route": "normal"}
+        })
+        return result
+    # Clear the offer flag if user didn't respond affirmatively
+    if support_ticket_offer_sent:
+        result.update({
+            "support_ticket_route": "normal",
+            "support_ticket_offer_sent": False,
+        })
+        return result
+    result["support_ticket_route"] = "normal"
+    return result
 
 
 async def support_ticket_node(
@@ -297,6 +315,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=reply)],
             "support_ticket_flow": "verify_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Step: verify_asked -> store email, ask category
     if flow == "verify_asked":
@@ -307,6 +326,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=reply)],
             "support_ticket_flow": "category_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Step: category_asked -> parse category, ask body or use summary
     if flow == "category_asked":
@@ -325,6 +345,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=reply)],
             "support_ticket_flow": "body_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Step: body_asked -> set body, show summary and ask confirm
     if flow == "body_asked":
@@ -339,6 +360,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=summary)],
             "support_ticket_flow": "confirm_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Step: confirm_asked -> yes -> create_request; no -> modify_asked
     if flow == "confirm_asked":
@@ -349,10 +371,13 @@ async def support_ticket_node(
                 "body": draft.get("body") or unanswered_question or "No description.",
                 "unanswered_question": draft.get("unanswered_question") or unanswered_question,
             }
+            logger.info("Support ticket flow: Creating ticket request for category=%s", create_request.get("category"))
             return {
                 "messages": [AIMessage(content="Your support ticket has been submitted.")],
                 "support_ticket_flow": None,
                 "support_ticket_draft": None,
+                "support_ticket_offer_sent": None,  # Clear the offer flag too
+                "unanswered_question": None,  # Clear unanswered question
                 "support_ticket_create_request": create_request,
             }
         reply = "What would you like to change? You can say 'category', 'body', or 'both'."
@@ -360,6 +385,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=reply)],
             "support_ticket_flow": "modify_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Step: modify_asked -> re-ask category and/or body, then confirm_asked again
     if flow == "modify_asked":
@@ -375,6 +401,7 @@ async def support_ticket_node(
                 "messages": [AIMessage(content=reply)],
                 "support_ticket_flow": "category_asked",
                 "support_ticket_draft": draft,
+                "support_ticket_create_request": {},
             }
         if draft.get("body") is None:
             reply = "Please provide the ticket body again (or say 'use summary' to use your original question)."
@@ -382,6 +409,7 @@ async def support_ticket_node(
                 "messages": [AIMessage(content=reply)],
                 "support_ticket_flow": "body_asked",
                 "support_ticket_draft": draft,
+                "support_ticket_create_request": {},
             }
         body = draft.get("body") or unanswered_question or "No description."
         summary = f"**Category:** {draft.get('category', 'N/A')}\n\n**Body:** {body}\n\nIs this correct? Reply Yes or No."
@@ -389,6 +417,7 @@ async def support_ticket_node(
             "messages": [AIMessage(content=summary)],
             "support_ticket_flow": "confirm_asked",
             "support_ticket_draft": draft,
+            "support_ticket_create_request": {},
         }
     # Fallback: treat as verify
     reply = "Please confirm your email address for this ticket."
@@ -396,6 +425,7 @@ async def support_ticket_node(
         "messages": [AIMessage(content=reply)],
         "support_ticket_flow": "verify_asked",
         "support_ticket_draft": draft,
+        "support_ticket_create_request": {},
     }
 
 
@@ -492,6 +522,7 @@ async def policy_gate_node(
         "policy_refusal_text": decision.refusal_text,
         "policy_decision_source": decision.decision_source,
         "debug_trace": trace,
+        "support_ticket_create_request": {},
     }
 
     if not decision.allow:
@@ -521,7 +552,11 @@ async def intent_router_node(
             summary="No user message found; defaulted route to hybrid.",
             details={"final_intent": "hybrid"},
         )
-        return {"intent": "hybrid", "debug_trace": trace}
+        return {
+            "intent": "hybrid",
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     user_state = (state.get("user_state") or "").upper()
     if user_state == "GUEST":
@@ -534,7 +569,11 @@ async def intent_router_node(
             summary="Forced guest request to rag agent path.",
             details={"user_state": user_state, "final_intent": "rag"},
         )
-        return {"intent": "rag", "debug_trace": trace}
+        return {
+            "intent": "rag",
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     messages_raw = state.get("messages", []) or []
     history = _history_from_messages(messages_raw[-6:]) if messages_raw else []
@@ -567,7 +606,11 @@ async def intent_router_node(
             },
         )
         logger.warning("LLM intent detection failed: %s", e)
-        return {"intent": final.value, "debug_trace": trace}
+        return {
+            "intent": final.value,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     token = (reply or "").strip().upper().split("\n")[0].split()[0].strip(".,;:")
     raw_intent = _INTENT_MAP.get(token, "hybrid")
@@ -591,7 +634,11 @@ async def intent_router_node(
         },
     )
     logger.info("Intent detected | raw=%s | final=%s", token, final.value)
-    return {"intent": final.value, "debug_trace": trace}
+    return {
+        "intent": final.value,
+        "debug_trace": trace,
+        "support_ticket_create_request": {},
+    }
 
 
 # ---------------------------------------------------------------------
@@ -690,7 +737,12 @@ async def rag_node(
                 summary="Memory question had no prior messages.",
                 details={"history_messages": 0},
             )
-            return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+            return {
+                "messages": [AIMessage(content=answer)],
+                "rag_result": answer,
+                "debug_trace": trace,
+                "support_ticket_create_request": {},
+            }
 
         mem_start = time.perf_counter()
         msgs = [{"role": "system", "content": MEMORY_SYSTEM_PROMPT + lang_instruction}]
@@ -721,7 +773,12 @@ async def rag_node(
                 duration_ms=_duration_ms(mem_start),
                 details={"error": _truncate_text(e, 500)},
             )
-        return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+        return {
+            "messages": [AIMessage(content=answer)],
+            "rag_result": answer,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     embed_query_text = message
     if query_expansion_enabled:
@@ -762,7 +819,12 @@ async def rag_node(
             duration_ms=_duration_ms(embed_start),
             details={"error": _truncate_text(e, 500)},
         )
-        return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+        return {
+            "messages": [AIMessage(content=answer)],
+            "rag_result": answer,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     retrieve_start = time.perf_counter()
     try:
@@ -779,7 +841,12 @@ async def rag_node(
             duration_ms=_duration_ms(retrieve_start),
             details={"error": _truncate_text(e, 500)},
         )
-        return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+        return {
+            "messages": [AIMessage(content=answer)],
+            "rag_result": answer,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     points = list(points or [])
     _append_step(
@@ -794,7 +861,12 @@ async def rag_node(
 
     if not points:
         answer = "Hmm — I couldn't find anything helpful. Could you rephrase?"
-        return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+        return {
+            "messages": [AIMessage(content=answer)],
+            "rag_result": answer,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     scored = sorted(
         [p for p in points if p.score is not None],
@@ -811,7 +883,12 @@ async def rag_node(
             summary="Retrieved documents had no usable scores.",
             details={"retrieved_points": len(points)},
         )
-        return {"messages": [AIMessage(content=answer)], "rag_result": answer, "debug_trace": trace}
+        return {
+            "messages": [AIMessage(content=answer)],
+            "rag_result": answer,
+            "debug_trace": trace,
+            "support_ticket_create_request": {},
+        }
 
     strong = scored[:FINAL_K]
     retrieval_meta = build_retrieval_metadata(strong)
@@ -870,6 +947,7 @@ async def rag_node(
                 "debug_trace": trace,
                 "support_ticket_offer_sent": True,
                 "unanswered_question": message,
+                "support_ticket_create_request": {},
             }
 
     context = _build_context(strong)
@@ -977,6 +1055,7 @@ async def rag_node(
         "rag_result": answer,
         "rag_metadata": rag_metadata,
         "debug_trace": trace,
+        "support_ticket_create_request": {},
     }
     if grounding_fallback:
         out["support_ticket_offer_sent"] = True
@@ -1016,6 +1095,7 @@ async def sql_node(
             "sql_result": answer,
             "sql_metadata": {"had_error": True, "guest_blocked": True},
             "debug_trace": trace,
+            "support_ticket_create_request": {},
         }
 
     user_id = state.get("user_id")
@@ -1039,6 +1119,7 @@ async def sql_node(
             "sql_result": answer,
             "sql_metadata": {"had_error": True, "missing_customer_context": True},
             "debug_trace": trace,
+            "support_ticket_create_request": {},
         }
 
     simple_start = time.perf_counter()
@@ -1068,6 +1149,7 @@ async def sql_node(
             "sql_result": answer,
             "sql_metadata": {"had_error": True, "sql_agent_error": True},
             "debug_trace": trace,
+            "support_ticket_create_request": {},
         }
 
     content = result.get("content") or "No results found."
@@ -1098,6 +1180,7 @@ async def sql_node(
         "sql_result": content,
         "sql_metadata": sql_metadata,
         "debug_trace": trace,
+        "support_ticket_create_request": {},  # Ensure it's cleared (empty dict)
     }
 
 
@@ -1301,6 +1384,7 @@ async def hybrid_node(
             "sql_result": sql_answer,
             "rag_result": rag_answer,
             "debug_trace": trace,
+            "support_ticket_create_request": {},
         }
 
     candidates = [
@@ -1487,6 +1571,7 @@ async def hybrid_node(
             "debug_trace": trace,
             "support_ticket_offer_sent": True,
             "unanswered_question": message,
+            "support_ticket_create_request": {},  # Ensure it's cleared (empty dict)
         }
     return {
         "messages": [AIMessage(content=final_answer)],
@@ -1498,4 +1583,5 @@ async def hybrid_node(
         "candidate_scores": candidate_scores,
         "selected_candidate_id": selected_candidate_id,
         "debug_trace": trace,
+        "support_ticket_create_request": {},  # Ensure it's cleared (empty dict)
     }

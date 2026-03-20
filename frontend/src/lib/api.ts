@@ -220,6 +220,82 @@ export async function postChat(
   return res.json()
 }
 
+export interface StreamChunk {
+  type: 'content' | 'done'
+  content?: string
+  session_id?: string
+  assistant_message_id?: string | null
+  request_id?: string
+  turn_index?: number
+  intent?: string
+  debug_trace?: DebugTrace | null
+}
+
+export async function* postChatStream(
+  message: string,
+  sessionId?: string | null,
+  language?: string | null,
+  isVoice?: boolean
+): AsyncGenerator<StreamChunk, void, unknown> {
+  const body: { message: string; session_id?: string; language?: string; is_voice?: boolean } = {
+    message,
+  }
+  if (sessionId != null && sessionId !== '') {
+    body.session_id = sessionId
+  }
+  if (language != null && language !== '') {
+    body.language = language
+  }
+  if (isVoice === true) {
+    body.is_voice = true
+  }
+  const res = await fetch(`${API_BASE}/api/v1/chat/stream`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+  })
+  handleResponse(res)
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `Request failed: ${res.status}`)
+  }
+
+  const reader = res.body?.getReader()
+  if (!reader) {
+    throw new Error('Response body is not readable')
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          const data = line.slice(6)
+          if (data.trim()) {
+            try {
+              const chunk = JSON.parse(data) as StreamChunk
+              yield chunk
+            } catch (e) {
+              console.error('Failed to parse chunk:', e)
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export async function postTTS(text: string): Promise<ArrayBuffer> {
   const res = await fetch(`${API_BASE}/api/v1/voice/tts`, {
     method: 'POST',
