@@ -7,11 +7,14 @@ without changing the rest of the code.
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 from typing import Any, List, Optional
 
 import httpx
+import redis.asyncio as aioredis
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -27,6 +30,13 @@ CHAT_TIMEOUT = 60.0
 DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
 _shared_client: Optional[httpx.AsyncClient] = None
 _shared_client_lock = asyncio.Lock()
+
+# Redis cache configuration
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+CACHE_TTL = 3600  # 1 hour
+_redis_client: Optional[aioredis.Redis] = None
+_redis_lock = asyncio.Lock()
 
 
 def _messages_to_llama_format(messages: list[dict[str, str]]) -> dict[str, str]:
@@ -62,11 +72,78 @@ async def _get_shared_client() -> httpx.AsyncClient:
     return _shared_client
 
 
+async def _get_redis_client() -> Optional[aioredis.Redis]:
+    """Get or create Redis client for caching."""
+    global _redis_client
+    if _redis_client is None:
+        async with _redis_lock:
+            if _redis_client is None:
+                try:
+                    _redis_client = await aioredis.from_url(
+                        f"redis://{REDIS_HOST}:{REDIS_PORT}",
+                        decode_responses=True,
+                        socket_connect_timeout=5
+                    )
+                    await _redis_client.ping()
+                    logger.info(f"Redis cache connected at {REDIS_HOST}:{REDIS_PORT}")
+                except Exception as e:
+                    logger.warning(f"Redis cache unavailable: {e}. Caching disabled.")
+                    _redis_client = None
+    return _redis_client
+
+
+def _generate_cache_key(messages: list[dict[str, str]], temperature: float, seed: int, max_tokens: Optional[int], stop: Optional[list[str]]) -> str:
+    """Generate cache key from request parameters."""
+    cache_data = {
+        "messages": messages,
+        "temperature": temperature,
+        "seed": seed,
+        "max_tokens": max_tokens,
+        "stop": stop,
+        "model": DEFAULT_OLLAMA_MODEL
+    }
+    cache_string = json.dumps(cache_data, sort_keys=True)
+    cache_hash = hashlib.sha256(cache_string.encode()).hexdigest()
+    return f"llm:chat:{DEFAULT_OLLAMA_MODEL}:{cache_hash}"
+
+
+async def _get_cached_response(cache_key: str) -> Optional[str]:
+    """Retrieve cached LLM response."""
+    redis = await _get_redis_client()
+    if not redis:
+        return None
+    try:
+        cached = await redis.get(cache_key)
+        if cached:
+            logger.info(f"Cache HIT: {cache_key[:50]}...")
+            return cached
+        logger.debug(f"Cache MISS: {cache_key[:50]}...")
+        return None
+    except Exception as e:
+        logger.warning(f"Cache retrieval error: {e}")
+        return None
+
+
+async def _set_cached_response(cache_key: str, response: str) -> None:
+    """Store LLM response in cache."""
+    redis = await _get_redis_client()
+    if not redis:
+        return
+    try:
+        await redis.setex(cache_key, CACHE_TTL, response)
+        logger.debug(f"Cached response: {cache_key[:50]}...")
+    except Exception as e:
+        logger.warning(f"Cache storage error: {e}")
+
+
 async def close_shared_chat_client() -> None:
-    global _shared_client
+    global _shared_client, _redis_client
     if _shared_client is not None and not _shared_client.is_closed:
         await _shared_client.aclose()
     _shared_client = None
+    if _redis_client is not None:
+        await _redis_client.close()
+        _redis_client = None
 
 
 async def chat(
@@ -91,6 +168,12 @@ async def chat(
     Returns:
         The assistant reply content as a string.
     """
+    # Check cache first
+    cache_key = _generate_cache_key(messages, temperature, seed, max_tokens, stop)
+    cached_response = await _get_cached_response(cache_key)
+    if cached_response:
+        return cached_response
+    
     normalized_url = (url or "").strip().lower()
     is_openai = "/v1/chat/completions" in normalized_url or "openai" in normalized_url
     is_ollama_chat = normalized_url.endswith("/api/chat") or "/api/chat?" in normalized_url
@@ -161,7 +244,10 @@ async def chat(
     for key in ("content", "message", "text", "response", "output"):
         if key in data:
             c = data[key]
-            return (c.strip() if isinstance(c, str) else str(c))
+            result = (c.strip() if isinstance(c, str) else str(c))
+            # Cache the response
+            await _set_cached_response(cache_key, result)
+            return result
 
     raise ValueError(f"Could not extract assistant content from response: {list(data.keys())}")
 

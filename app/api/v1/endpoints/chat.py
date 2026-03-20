@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from typing import Any, Literal, Optional
@@ -11,6 +12,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from prisma import Prisma
+import redis.asyncio as aioredis
+import os
 
 from app.api.dependencies import get_current_user, get_current_user_optional, get_graph, get_prisma
 from app.core.config import get_settings
@@ -105,6 +108,74 @@ from app.services.telemetry_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+# Redis cache for high-level response caching
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+RESPONSE_CACHE_TTL = 3600  # 1 hour
+_response_cache_client: Optional[aioredis.Redis] = None
+_response_cache_lock = asyncio.Lock()
+
+
+async def _get_response_cache() -> Optional[aioredis.Redis]:
+    """Get or create Redis client for response caching."""
+    global _response_cache_client
+    if _response_cache_client is None:
+        async with _response_cache_lock:
+            if _response_cache_client is None:
+                try:
+                    _response_cache_client = await aioredis.from_url(
+                        f"redis://{REDIS_HOST}:{REDIS_PORT}",
+                        decode_responses=True,
+                        socket_connect_timeout=5
+                    )
+                    await _response_cache_client.ping()
+                    logger.info(f"Response cache connected at {REDIS_HOST}:{REDIS_PORT}")
+                except Exception as e:
+                    logger.warning(f"Response cache unavailable: {e}. High-level caching disabled.")
+                    _response_cache_client = None
+    return _response_cache_client
+
+
+def _generate_response_cache_key(message: str, customer_id: Optional[str], language: Optional[str]) -> str:
+    """Generate cache key for user query response."""
+    cache_data = {
+        "message": message.strip().lower(),
+        "customer_id": customer_id or "guest",
+        "language": language or "en"
+    }
+    cache_string = json.dumps(cache_data, sort_keys=True)
+    cache_hash = hashlib.sha256(cache_string.encode()).hexdigest()
+    return f"response:v1:{cache_hash}"
+
+
+async def _get_cached_response(cache_key: str) -> Optional[dict]:
+    """Retrieve cached response."""
+    redis = await _get_response_cache()
+    if not redis:
+        return None
+    try:
+        cached = await redis.get(cache_key)
+        if cached:
+            logger.info(f"✅ Response Cache HIT: {cache_key[:40]}...")
+            return json.loads(cached)
+        logger.debug(f"Response Cache MISS: {cache_key[:40]}...")
+        return None
+    except Exception as e:
+        logger.warning(f"Response cache retrieval error: {e}")
+        return None
+
+
+async def _set_cached_response(cache_key: str, response_data: dict) -> None:
+    """Store response in cache."""
+    redis = await _get_response_cache()
+    if not redis:
+        return
+    try:
+        await redis.setex(cache_key, RESPONSE_CACHE_TTL, json.dumps(response_data))
+        logger.info(f"💾 Cached response: {cache_key[:40]}...")
+    except Exception as e:
+        logger.warning(f"Response cache storage error: {e}")
 
 
 def _normalize_name(value: str) -> str:
@@ -238,6 +309,39 @@ async def _stream_chat_response(
     logger.info("Chat | User query (streaming): %s", body.message)
 
     settings = get_settings()
+    
+    # Check response cache FIRST (for streaming endpoint too)
+    customer_id = current_user.customer_id if current_user else None
+    cache_key = _generate_response_cache_key(body.message, customer_id, body.language)
+    cached_response = await _get_cached_response(cache_key)
+    
+    if cached_response:
+        logger.info("⚡ Returning cached response for streaming query")
+        # Stream the cached content
+        content = cached_response.get("content", "")
+        words = content.split()
+        for i, word in enumerate(words):
+            chunk_data = {
+                "type": "content",
+                "content": word + (" " if i < len(words) - 1 else ""),
+            }
+            yield f"data: {json.dumps(chunk_data)}\n\n"
+            await asyncio.sleep(0.01)  # Faster streaming for cached responses
+        
+        # Send final metadata
+        final_data = {
+            "type": "done",
+            "session_id": cached_response.get("session_id"),
+            "assistant_message_id": cached_response.get("assistant_message_id"),
+            "request_id": cached_response.get("request_id"),
+            "turn_index": cached_response.get("turn_index"),
+            "intent": cached_response.get("intent"),
+            "debug_trace": cached_response.get("debug_trace"),
+            "from_cache": True
+        }
+        yield f"data: {json.dumps(final_data)}\n\n"
+        return
+    
     request_id = str(uuid4())
     trace_created_at = datetime.now(timezone.utc)
     user_state = UserState.REGISTERED if current_user else UserState.GUEST
@@ -765,6 +869,18 @@ async def _stream_chat_response(
             yield f"data: {json.dumps(chunk_data)}\n\n"
             await asyncio.sleep(0.03)
 
+    # Cache the response for future identical queries
+    response_data = {
+        "content": content,
+        "intent": intent,
+        "session_id": session_id,
+        "assistant_message_id": message_ids.get("assistant_message_id"),
+        "request_id": request_id,
+        "turn_index": turn_index,
+        "debug_trace": debug_trace,
+    }
+    await _set_cached_response(cache_key, response_data)
+    
     # Send final metadata
     final_data = {
         "type": "done",
@@ -774,6 +890,7 @@ async def _stream_chat_response(
         "turn_index": turn_index,
         "intent": intent,
         "debug_trace": debug_trace,
+        "from_cache": False
     }
     yield f"data: {json.dumps(final_data)}\n\n"
 
@@ -808,6 +925,16 @@ async def post_chat(
     logger.info("Chat | User query: %s", body.message)
 
     settings = get_settings()
+    
+    # Check response cache FIRST (before any processing)
+    customer_id = current_user.customer_id if current_user else None
+    cache_key = _generate_response_cache_key(body.message, customer_id, body.language)
+    cached_response = await _get_cached_response(cache_key)
+    
+    if cached_response:
+        logger.info("⚡ Returning cached response for query")
+        return ChatResponse(**cached_response)
+    
     request_id = str(uuid4())
     trace_created_at = datetime.now(timezone.utc)
     user_state = UserState.REGISTERED if current_user else UserState.GUEST
@@ -1321,7 +1448,7 @@ async def post_chat(
             learning_exclusion_reason=learning_exclusion_reason,
         )
 
-    return ChatResponse(
+    response = ChatResponse(
         content=content,
         intent=intent,
         session_id=session_id,
@@ -1330,6 +1457,20 @@ async def post_chat(
         turn_index=turn_index,
         debug_trace=debug_trace,
     )
+    
+    # Cache the response for future identical queries
+    response_data = {
+        "content": content,
+        "intent": intent,
+        "session_id": session_id,
+        "assistant_message_id": message_ids.get("assistant_message_id"),
+        "request_id": request_id,
+        "turn_index": turn_index,
+        "debug_trace": debug_trace,
+    }
+    await _set_cached_response(cache_key, response_data)
+    
+    return response
 
 
 @router.post("/feedback", response_model=ChatFeedbackResponse)

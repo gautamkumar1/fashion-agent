@@ -24,6 +24,8 @@ services:
       OLLAMA_MODEL: llama3.1:8b
       VIBEVOICE_URL: http://localhost:3000
       CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173"
+      REDIS_HOST: localhost
+      REDIS_PORT: "6379"
     restart: unless-stopped
 
   qdrant:
@@ -47,7 +49,22 @@ services:
         - "host.docker.internal:host-gateway"
       environment:
         OLLAMA_HOST: http://host.docker.internal:11434
+        REDIS_HOST: redis
+        REDIS_PORT: "6379"
+      depends_on:
+        - redis
       restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-fashion-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - ai-fashion-redis_data:/data
+    command: redis-server --appendonly yes
+    restart: always
 
 volumes:
   ai-fashion-qdrant_data:
+  ai-fashion-redis_data:
