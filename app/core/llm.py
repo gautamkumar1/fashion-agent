@@ -232,13 +232,19 @@ async def chat(
         msg = data["choices"][0].get("message") or data["choices"][0]
         content = msg.get("content") if isinstance(msg, dict) else None
         if content is not None:
-            return content.strip() if isinstance(content, str) else str(content)
+            result = content.strip() if isinstance(content, str) else str(content)
+            # Cache the response
+            await _set_cached_response(cache_key, result)
+            return result
 
     # Ollama /api/chat format
     message = data.get("message")
     if isinstance(message, dict) and message.get("content") is not None:
         content = message["content"]
-        return content.strip() if isinstance(content, str) else str(content)
+        result = content.strip() if isinstance(content, str) else str(content)
+        # Cache the response
+        await _set_cached_response(cache_key, result)
+        return result
 
     # Simple format fallback
     for key in ("content", "message", "text", "response", "output"):

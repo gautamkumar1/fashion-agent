@@ -17,7 +17,7 @@ docker run -d \
   -v ollama:/root/.ollama \
   ollama
 ```
-
+docker run -d --name ollama --gpus all -p 11434:11434 -v ollama:/root/.ollama ollama
 The `-v ollama:/root/.ollama` volume keeps downloaded models across container restarts.
 
 ### 2. Download and run Llama 3.1 8B
