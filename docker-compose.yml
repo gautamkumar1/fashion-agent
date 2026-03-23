@@ -26,6 +26,7 @@ services:
       CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173"
       REDIS_HOST: localhost
       REDIS_PORT: "6379"
+      ISCACHING: "true"
     restart: unless-stopped
 
   qdrant:

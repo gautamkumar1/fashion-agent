@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     ISVIBEVOICE: bool = False
     VIBEVOICE_URL: str = "http://localhost:3000"
 
+    # LLM Response Caching: when True, cache LLM responses in Redis; when False, skip caching
+    ISCACHING: bool = True
+
     # CORS: when allow_credentials=True, origins cannot be "*"; list allowed frontend origins (comma-separated).
     # Include both localhost and 127.0.0.1 so it works from Docker or local dev.
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"

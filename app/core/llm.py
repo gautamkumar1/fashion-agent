@@ -35,6 +35,7 @@ _shared_client_lock = asyncio.Lock()
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 CACHE_TTL = 3600  # 1 hour
+ISCACHING = os.getenv("ISCACHING", "true").lower() in ("true", "1", "yes")
 _redis_client: Optional[aioredis.Redis] = None
 _redis_lock = asyncio.Lock()
 
@@ -74,6 +75,9 @@ async def _get_shared_client() -> httpx.AsyncClient:
 
 async def _get_redis_client() -> Optional[aioredis.Redis]:
     """Get or create Redis client for caching."""
+    if not ISCACHING:
+        return None
+    
     global _redis_client
     if _redis_client is None:
         async with _redis_lock:
@@ -109,6 +113,9 @@ def _generate_cache_key(messages: list[dict[str, str]], temperature: float, seed
 
 async def _get_cached_response(cache_key: str) -> Optional[str]:
     """Retrieve cached LLM response."""
+    if not ISCACHING:
+        return None
+    
     redis = await _get_redis_client()
     if not redis:
         return None
@@ -126,6 +133,9 @@ async def _get_cached_response(cache_key: str) -> Optional[str]:
 
 async def _set_cached_response(cache_key: str, response: str) -> None:
     """Store LLM response in cache."""
+    if not ISCACHING:
+        return
+    
     redis = await _get_redis_client()
     if not redis:
         return
