@@ -43,7 +43,7 @@ async def create_feedback(
     session_id: str,
     message_id: Optional[str],
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     feedback_type: str,
     reason_code: Optional[str] = None,
     correction_text: Optional[str] = None,

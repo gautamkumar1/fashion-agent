@@ -17,6 +17,7 @@ What the project uses and what runs where.
 **Docker (docker-compose.yml)**  
 - **PostgreSQL**: Image `postgres:16`. Container name `ai-fashion-postgres_db`. Port 5438 on host maps to 5432. Used for app data, sessions, and LangGraph checkpointer.  
 - **Qdrant**: Image `qdrant/qdrant:latest`. Container name `ai-fashion-qdrant_db`. Ports 6333 and 6334. Used for vector search.  
+- **Redis**: In-memory cache used for chat response caching and low-level LLM response caching (`REDIS_HOST`/`REDIS_PORT`, default `localhost:6379`).  
 - The FastAPI app itself is not in this compose file; you run it on the host (e.g. `uvicorn app.main:app`).
 
 **Database**  
@@ -49,6 +50,7 @@ What the project uses and what runs where.
 | App server       | FastAPI, Uvicorn                     | Host (not in docker-compose)        |
 | Database         | PostgreSQL 16, Prisma                | Docker: postgres:16, port 5438      |
 | Vector DB        | Qdrant                               | Docker: qdrant/qdrant, port 6333    |
+| Cache            | Redis                                | `REDIS_HOST`/`REDIS_PORT` (default 6379) |
 | LLM              | Any HTTP chat API (LLAMA_URL)        | Your choice (local or cloud)         |
 | Embeddings       | Any HTTP embedding API (EMBEDDING_URL) | Your choice (local or cloud)      |
 | TTS              | VibeVoice or OpenAI                  | VIBEVOICE_URL or OPENAI_API_KEY     |
@@ -107,6 +109,11 @@ Edit `.env`. Minimum you must set:
 - `EMBEDDING_DIMENSION` – dimension of vectors (e.g. `384` or `1536`).
 
 Optional: `OPENAI_API_KEY`, `ISVIBEVOICE`, `VIBEVOICE_URL`, and other flags from `app/core/config.py`.
+
+Caching-related env vars used by the app:
+- `ISCACHING` – enables/disables Redis-backed LLM response caching in `app/core/llm.py` (default `true`).
+- `REDIS_HOST` – Redis host used by both chat-level and LLM-level caches (default `localhost`).
+- `REDIS_PORT` – Redis port used by both cache layers (default `6379`).
 
 **1.5 Prisma: generate client and database**
 
@@ -231,6 +238,7 @@ flowchart TB
     subgraph Data["Data & External"]
         DB[(PostgreSQL\nPrisma)]
         QD[(Qdrant)]
+        RC[(Redis Cache)]
         LLM[LLM API]
         EMB[Embedding API]
         TTS[TTS API]
@@ -244,9 +252,10 @@ flowchart TB
     A1 --> DB
     Graph --> PG --> IR --> SA & RA & HA
     SA & RA & HA --> Services
-    Services --> DB & QD & LLM & EMB
+    Services --> DB & QD & RC & LLM & EMB
     A5 --> TTS
     Graph --> DB
+    A3 --> RC
 ```
 
 ### LangGraph request flow (chat path)
@@ -325,6 +334,11 @@ flowchart TB
         ST[messages, intent, user_state,\ncustomer_id, policy_*, candidate_*,\ncorrection_hints, wrqs_weights, ...]
     end
 
+    subgraph Cache["Redis cache"]
+        C1[Chat response cache\nkey: message+customer+language]
+        C2[LLM response cache\nkey: prompt+params+model]
+    end
+
     subgraph PostgreSQL["PostgreSQL (Prisma)"]
         U[User, Customer]
         CS[ChatSession]
@@ -348,6 +362,8 @@ flowchart TB
     G --> PostgreSQL
     G --> Qdrant
     G --> External
+    API --> Cache
+    Cache --> External
     API --> PostgreSQL
 ```
 
@@ -430,7 +446,7 @@ Settings from environment (pydantic-settings): DATABASE_URL, SECRET_KEY, token e
 JWT creation (create_access_token) and verification, password hashing and verification (passlib bcrypt_sha256). Algorithm HS256.
 
 **core/llm.py**  
-Async chat function that POSTs to a configurable URL (LLAMA_URL). Supports OpenAI-style (messages array) and Llama-style (message + system_prompt) APIs. Also exposes a LangChain BaseChatModel wrapper (ChatModelViaHTTP) for use in the graph.
+Async chat function that POSTs to a configurable URL (LLAMA_URL). Supports OpenAI-style (messages array) and Llama-style (message + system_prompt) APIs. Adds Redis-backed LLM response caching (TTL 1 hour) keyed by prompt + generation parameters + model when `ISCACHING=true`. Also exposes a LangChain BaseChatModel wrapper (ChatModelViaHTTP) for use in the graph.
 
 **core/qdrant.py**  
 Creates a QdrantClient from config (host, port).
@@ -461,7 +477,7 @@ Single API router that includes: auth, intent, chat, voice, sql_agent.
 - POST /intent: body has message; runs intent_router.detect_intent and returns which agent (sql, rag, hybrid). No auth required in router; middleware may still apply.
 
 **api/v1/endpoints/chat.py**  
-- POST /chat: main entry. Resolves session (guest or body.session_id), optional customer by name, learning preferences, correction hints, release WRQS weights. Translates non-English input to English for the graph, then invokes the LangGraph with messages and state. After response: policy audit, learning guardrails, quality scoring (TQS/KGS), persistence of turn, telemetry events, feedback/handoff handling. Returns content, intent, session_id, message ids, turn_index, debug_trace.  
+- POST /chat: main entry. Resolves session (guest or body.session_id), optional customer by name, learning preferences, correction hints, release WRQS weights. Checks Redis high-level response cache first (message + customer + language key); on miss, translates non-English input to English for the graph and invokes LangGraph. After response: policy audit, learning guardrails, quality scoring (TQS/KGS), persistence of turn, telemetry events, feedback/handoff handling. Caches successful responses and returns content, intent, session_id, message ids, turn_index, debug_trace.  
 - POST /chat/feedback: store user feedback on an assistant message; correction memory and long-term consent.  
 - POST /chat/handoff: enqueue human handoff for a message.  
 - GET /chat/sessions/{session_id}/history: full history and latest trace.  

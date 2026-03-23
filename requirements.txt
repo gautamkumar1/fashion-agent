@@ -28,3 +28,4 @@ pytest-asyncio
 pymysql
 openai
 pinecone
+redis[hiredis]

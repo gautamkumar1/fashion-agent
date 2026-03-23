@@ -103,7 +103,7 @@ async def get_ops_dashboard(prisma: Prisma, *, days: int) -> dict[str, Any]:
           COUNT(*) FILTER (WHERE "role" = 'assistant')::int AS assistant_count,
           COUNT(*) FILTER (WHERE "role" = 'user')::int AS user_count
         FROM "chat_message"
-        WHERE DATE("createdAt") BETWEEN $1::date AND $2::date
+        WHERE DATE("created_at") BETWEEN $1::date AND $2::date
         """,
         start_date.isoformat(),
         end_date.isoformat(),

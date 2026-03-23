@@ -39,7 +39,7 @@ async def ensure_learning_preferences(
     prisma: Prisma,
     *,
     user_id: int,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
 ) -> None:
     try:
         await prisma.execute_raw(
@@ -79,7 +79,7 @@ async def get_learning_preferences(
     prisma: Prisma,
     *,
     user_id: int,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
 ) -> dict[str, bool]:
     try:
         await ensure_learning_preferences(
@@ -127,7 +127,7 @@ async def upsert_learning_preferences(
     prisma: Prisma,
     *,
     user_id: int,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     long_term_personalization_opt_in: Optional[bool] = None,
     telemetry_learning_opt_in: Optional[bool] = None,
 ) -> dict[str, bool]:

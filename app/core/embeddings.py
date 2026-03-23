@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -12,6 +13,24 @@ from app.core.config import Settings
 logger = logging.getLogger(__name__)
 
 EMBED_TIMEOUT = 60.0
+_shared_embed_client: httpx.AsyncClient | None = None
+_shared_embed_client_lock = asyncio.Lock()
+
+
+async def _get_shared_embed_client() -> httpx.AsyncClient:
+    global _shared_embed_client
+    if _shared_embed_client is None or _shared_embed_client.is_closed:
+        async with _shared_embed_client_lock:
+            if _shared_embed_client is None or _shared_embed_client.is_closed:
+                _shared_embed_client = httpx.AsyncClient(timeout=EMBED_TIMEOUT)
+    return _shared_embed_client
+
+
+async def close_embedding_http_client() -> None:
+    global _shared_embed_client
+    if _shared_embed_client is not None and not _shared_embed_client.is_closed:
+        await _shared_embed_client.aclose()
+    _shared_embed_client = None
 
 
 def _parse_embedding_response(data: dict[str, Any], texts_count: int) -> list[list[float]]:
@@ -34,10 +53,10 @@ async def embed_query(embedding_url: str, query: str) -> list[float]:
     Uses the same API contract as scripts/load_pdf_rag.py: POST with {"text": [query]}.
     """
     url = embedding_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=EMBED_TIMEOUT) as client:
-        response = await client.post(url, json={"text": [query]})
-        response.raise_for_status()
-        data = response.json()
+    client = await _get_shared_embed_client()
+    response = await client.post(url, json={"text": [query]})
+    response.raise_for_status()
+    data = response.json()
 
     vectors = _parse_embedding_response(data, 1)
     if not vectors:
@@ -77,8 +96,8 @@ async def embed_batch(embedding_url: str, texts: list[str]) -> list[list[float]]
     if not texts:
         return []
     url = embedding_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=EMBED_TIMEOUT) as client:
-        response = await client.post(url, json={"text": texts})
-        response.raise_for_status()
-        data = response.json()
+    client = await _get_shared_embed_client()
+    response = await client.post(url, json={"text": texts})
+    response.raise_for_status()
+    data = response.json()
     return _parse_embedding_response(data, len(texts))

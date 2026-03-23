@@ -72,7 +72,7 @@ def validate_and_prepare(sql: str) -> str:
 # ---------------------------------------------------------------------------
 def enforce_customer_scope(
     sql: str,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     user_id: Optional[int] = None,
 ) -> str:
     """Final safety net - blocks invalid joins/filters that LLM still generates."""
@@ -110,7 +110,7 @@ def enforce_customer_scope(
         try:
             _assert_expected_filter(
                 stmt=stmt,
-                expected_value=int(customer_id),
+                expected_value=customer_id,
                 column_name="customer_id",
                 table_aliases=alias_map.get("ticket", {"ticket"}),
                 label="ticket.customer_id",
@@ -125,7 +125,7 @@ def enforce_customer_scope(
         try:
             _assert_expected_filter(
                 stmt=stmt,
-                expected_value=int(customer_id),
+                expected_value=customer_id,
                 column_name="id",
                 table_aliases=alias_map.get("customer", {"customer"}),
                 label="customer.id",
@@ -145,7 +145,7 @@ def enforce_customer_scope(
 def run_sql_firewall(
     sql: str,
     *,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     user_id: Optional[int],
 ) -> str:
     """Final firewall before execution."""
@@ -214,7 +214,7 @@ def _reject_forbidden_tables(stmt: exp.Expression) -> None:
 def _reject_broad_cross_user_aggregates(
     stmt: exp.Expression,
     *,
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     user_id: Optional[int],
 ) -> None:
     """Block aggregates that ignore customer scoping."""

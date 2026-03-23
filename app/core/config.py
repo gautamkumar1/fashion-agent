@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     # LLM chat API (intent router, etc.)
     LLAMA_URL: str
+    OLLAMA_MODEL: str = "llama3.1:8b"
 
     # OpenAI (Realtime API for voice)
     OPENAI_API_KEY: str = ""
@@ -38,6 +39,9 @@ class Settings(BaseSettings):
     # TTS backend: when True use VibeVoice at VIBEVOICE_URL, when False use OpenAI
     ISVIBEVOICE: bool = False
     VIBEVOICE_URL: str = "http://localhost:3000"
+
+    # LLM Response Caching: when True, cache LLM responses in Redis; when False, skip caching
+    ISCACHING: bool = True
 
     # CORS: when allow_credentials=True, origins cannot be "*"; list allowed frontend origins (comma-separated).
     # Include both localhost and 127.0.0.1 so it works from Docker or local dev.

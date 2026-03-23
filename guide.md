@@ -13,6 +13,11 @@ It depends on:
 - **External LLM HTTP API** (`LLAMA_URL`)
 - **External Embedding HTTP API** (`EMBEDDING_URL`)
 
+Note:
+- Prisma is still required for the backend database layer (auth, chat/session data, migrations, and related backend DB operations).
+- SQL agent currently uses schema v2 (`schema-embeddingV2`) from live Postgres via `load_live_postgres_schema_embeddings_v2.py`.
+- SQL agent is not using the old Prisma-schema embedding path.
+
 
 ### Scripts
 Link -> https://github.com/Onliest-LLC/AIChatbot/tree/main/scripts
@@ -20,7 +25,8 @@ Link -> https://github.com/Onliest-LLC/AIChatbot/tree/main/scripts
 |--------|-----|
 | `scripts/load_pdf_rag.py` | Ingest PDF/DOCX into Qdrant for RAG |
 | `scripts/load_pdfs1_openai_pinecone_rag.py` | Ingest PDFs into Pinecone (OpenAI embeddings) |
-| `scripts/load_schema_embeddings.py` | Schema chunks → Qdrant for SQL-agent RAG |
+| `scripts/load_schema_embeddings.py` | Legacy schema chunks loader (from `schema.prisma`) |
+| `scripts/load_live_postgres_schema_embeddings_v2.py` | Read live Postgres schema and update schema embeddings in Qdrant |
 | `scripts/load_sql_schema_pinecone.py` | Schema chunks → Pinecone for SQL-agent RAG |
 | `scripts/load_csv_data.py` | Load CSVs into Postgres via Prisma |
 | `scripts/load_csv_to_mysql.py` | Load CSVs into MySQL |
@@ -98,7 +104,7 @@ Ports:
 
 ### D) Migrate DB (create tables)
 
-This is required on first run (and any time you change the Prisma schema).
+This is required on first run (and any time you change the Prisma schema for backend tables).
 
 ```bash
 python -m prisma migrate deploy
@@ -128,15 +134,22 @@ python scripts/load_pdf_rag.py
 
 If you add new document types, update `scripts/load_pdf_rag.py` accordingly.
 
-#### 3) Load DB schema embeddings → Qdrant (SQL-agent RAG)
+#### 3) Update SQL-agent schema embeddings from live Postgres
 
-Generates embeddings from `schema.prisma` and stores them in Qdrant for the SQL agent.
+For SQL agent, use the live Postgres loader (v2). It reads your real database schema and updates Qdrant.
+
+You should run this whenever:
+- you add a new database
+- you add/remove tables
+- you add/remove/change columns
+
+Simple rule: if the Postgres schema changes, run this script.
 
 ```bash
-python scripts/load_schema_embeddings.py
+python scripts/load_live_postgres_schema_embeddings_v2.py
 ```
 
-If you add/remove tables or fields, re-run this.
+`scripts/load_schema_embeddings.py` is legacy (Prisma-file based). Currently, SQL agent uses schema v2 (`schema-embeddingV2`) from `load_live_postgres_schema_embeddings_v2.py`, not the old loader.
 
 ### Pinecone note (optional)
 
@@ -182,8 +195,10 @@ After the stack is up, run the same ingestion scripts inside the backend contain
 ```bash
 docker compose exec backend python scripts/load_csv_data.py
 docker compose exec backend python scripts/load_pdf_rag.py
-docker compose exec backend python scripts/load_schema_embeddings.py
+docker compose exec backend python scripts/load_live_postgres_schema_embeddings_v2.py
 ```
+
+For SQL agent, only run `load_live_postgres_schema_embeddings_v2.py` for schema updates.
 
 ---
 ## Testing with curl (per API)

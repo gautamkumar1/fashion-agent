@@ -5,3 +5,4 @@ ollama==0.3.3
 sentence-transformers==3.0.1
 transformers==4.45.0
 huggingface_hub==0.24.6
+redis==5.0.1

@@ -1,6 +1,6 @@
 #!/bin/sh
-# For Docker only. Do not run with python. Locally: python -m prisma migrate deploy
+# Entrypoint for Docker container.
+# DB tables are already created via chatbot_tables.sql — no migrations needed.
 set -e
 cd /app
-python -m prisma migrate deploy
 exec "$@"

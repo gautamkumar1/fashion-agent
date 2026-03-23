@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
+import { flushSync } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { LogOut, Menu, PanelRightClose, PanelRightOpen, X } from 'lucide-react'
 import { ChatSidebar, type ChatSession } from '@/components/chat-sidebar'
@@ -18,7 +19,7 @@ import {
   getLearningPreferences,
   getOpsDashboard,
   getReleaseStatus,
-  postChat,
+  postChatStream,
   postChatFeedback,
   postChatHandoff,
   postReleaseCanaryRollback,
@@ -239,7 +240,6 @@ export function MainChatPage() {
       const wasFirstMessage = messages.length === 0
       const currentSession = sessions.find((s) => s.id === currentSessionId)
       const ownBackendSessionId = isGuest ? undefined : currentSession?.backendSessionId ?? undefined
-      // Use shared session (from widget) when available so both use same backend session
       const backendSessionId =
         chatSession?.sharedBackendSessionId ?? ownBackendSessionId ?? undefined
 
@@ -253,43 +253,91 @@ export function MainChatPage() {
       setMessages((prev) => (isGuest ? [userMessage] : [...prev, userMessage]))
       setIsLoading(true)
 
-      let response: Awaited<ReturnType<typeof postChat>> | null = null
+      const assistantMessageId = `assistant-${Date.now()}`
+      let sessionId: string | null = null
+      let backendMsgId: string | null | undefined = undefined
+      let trace: DebugTrace | null = null
+      let hasError = false
+      let messageAdded = false
+
       try {
-        response = await postChat(content, backendSessionId)
-        setLatestTrace(response.debug_trace ?? null)
-        chatSession?.setSharedBackendSessionId(response.session_id ?? null)
-        const assistantMessage: Message = {
-          id: `assistant-${Date.now()}`,
-          role: 'assistant',
-          content: response.content,
-          timestamp: new Date(),
-          backendMessageId: response.assistant_message_id ?? undefined,
-          feedbackType: null,
+        for await (const chunk of postChatStream(content, backendSessionId)) {
+          if (chunk.type === 'content' && chunk.content) {
+            flushSync(() => {
+              setMessages((prev) => {
+                // Add the message only when first content arrives
+                if (!messageAdded) {
+                  messageAdded = true
+                  const assistantMessage: Message = {
+                    id: assistantMessageId,
+                    role: 'assistant',
+                    content: chunk.content || '',
+                    timestamp: new Date(),
+                    backendMessageId: undefined,
+                    feedbackType: null,
+                  }
+                  return isGuest ? [userMessage, assistantMessage] : [...prev, assistantMessage]
+                }
+                // Update existing message with new content
+                return prev.map((msg) =>
+                  msg.id === assistantMessageId
+                    ? { ...msg, content: msg.content + chunk.content }
+                    : msg
+                )
+              })
+            })
+          } else if (chunk.type === 'done') {
+            sessionId = chunk.session_id ?? null
+            backendMsgId = chunk.assistant_message_id
+            trace = chunk.debug_trace ?? null
+            setLatestTrace(trace)
+            chatSession?.setSharedBackendSessionId(sessionId)
+            setMessages((prev) =>
+              prev.map((msg) =>
+                msg.id === assistantMessageId
+                  ? { ...msg, backendMessageId: backendMsgId ?? undefined }
+                  : msg
+              )
+            )
+          }
         }
-        setMessages((prev) => (isGuest ? [userMessage, assistantMessage] : [...prev, assistantMessage]))
       } catch (err) {
+        hasError = true
         setLatestTrace(null)
         const errorContent =
           err instanceof Error ? err.message : 'Sorry, something went wrong. Please try again.'
-        const errorMessage: Message = {
-          id: `assistant-${Date.now()}`,
-          role: 'assistant',
-          content: errorContent,
-          timestamp: new Date(),
-        }
-        setMessages((prev) => (isGuest ? [userMessage, errorMessage] : [...prev, errorMessage]))
+        setMessages((prev) => {
+          // If message was never added, add it now with error content
+          if (!messageAdded) {
+            const errorMessage: Message = {
+              id: assistantMessageId,
+              role: 'assistant',
+              content: errorContent,
+              timestamp: new Date(),
+              backendMessageId: undefined,
+              feedbackType: null,
+            }
+            return isGuest ? [userMessage, errorMessage] : [...prev, errorMessage]
+          }
+          // Otherwise update existing message
+          return prev.map((msg) =>
+            msg.id === assistantMessageId
+              ? { ...msg, content: errorContent }
+              : msg
+          )
+        })
       } finally {
         setIsLoading(false)
       }
 
-      if (!isGuest && wasFirstMessage && response) {
+      if (!isGuest && wasFirstMessage && sessionId && !hasError) {
         setSessions((prev) => {
           const title = content.slice(0, 40) + (content.length > 40 ? '…' : '')
           const newSession: ChatSession = {
             id: currentSessionId,
             title: title || 'New chat',
             date: formatSessionDate(new Date()),
-            backendSessionId: response.session_id,
+            backendSessionId: sessionId,
           }
           const exists = prev.some((s) => s.id === currentSessionId)
           if (exists) {

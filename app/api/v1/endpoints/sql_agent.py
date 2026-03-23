@@ -1,4 +1,4 @@
-"""SQL Agent API endpoint: Plan → Generate → Execute & Correct with schema RAG."""
+"""SQL Agent API endpoint for pure text-to-SQL execution."""
 
 import logging
 from typing import Optional
@@ -51,22 +51,29 @@ async def post_sql_agent(
     current_user: UserOut = Depends(get_current_user),
 ) -> SQLAgentResponse:
     """
-    Run the SQL Agent: Plan → Generate → Execute & Correct.
+    Run the SQL Agent using customer-scoped text-to-SQL.
     Requires JWT auth. Customer scope is enforced from the authenticated user (or selected_customer_name).
     """
     settings = get_settings()
-    customer_id: Optional[int] = current_user.customer_id
+    customer_id: Optional[str] = current_user.customer_id
     customer_name: Optional[str] = None
-    if current_user.customer:
-        customer_name = f"{current_user.customer.firstname} {current_user.customer.lastname}".strip()
+    
+    # Fetch customer name if customer_id is available
+    if customer_id:
+        try:
+            customer = await prisma.customer.find_unique(where={"id": customer_id})
+            if customer:
+                customer_name = f"{customer.firstname} {customer.lastname}".strip()
+        except Exception:
+            pass  # If customer fetch fails, continue without name
 
     selected_customer_name = (body.selected_customer_name or "").strip()
     if selected_customer_name:
         selected_customer = await _resolve_customer_by_name(prisma, selected_customer_name)
         if not selected_customer:
             raise HTTPException(status_code=404, detail="Selected customer was not found.")
-        selected_customer_id = int(selected_customer.id)
-        if customer_id is not None and int(customer_id) != selected_customer_id:
+        selected_customer_id = str(selected_customer.id)
+        if customer_id is not None and customer_id != selected_customer_id:
             raise HTTPException(
                 status_code=403,
                 detail="You can only access your own customer data.",

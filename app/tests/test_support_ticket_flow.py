@@ -17,13 +17,26 @@ async def test_support_ticket_router_normal_when_no_offer() -> None:
 
 @pytest.mark.asyncio
 async def test_support_ticket_router_normal_when_offer_sent_but_user_says_no() -> None:
-    """When offer was sent but user says no, route to normal."""
+    """When offer was sent but user says no, route to normal and clear the offer flag."""
     state = {
         "messages": [HumanMessage(content="no thanks")],
         "support_ticket_offer_sent": True,
     }
     out = await support_ticket_router_node(state)
     assert out.get("support_ticket_route") == "normal"
+    assert out.get("support_ticket_offer_sent") is False
+
+
+@pytest.mark.asyncio
+async def test_support_ticket_router_clears_offer_when_user_sends_different_question() -> None:
+    """When offer was sent but user asks a different question, clear the offer flag."""
+    state = {
+        "messages": [HumanMessage(content="What were my last orders?")],
+        "support_ticket_offer_sent": True,
+    }
+    out = await support_ticket_router_node(state)
+    assert out.get("support_ticket_route") == "normal"
+    assert out.get("support_ticket_offer_sent") is False
 
 
 @pytest.mark.asyncio
@@ -88,3 +101,18 @@ async def test_support_ticket_node_confirm_yes_returns_create_request() -> None:
     assert req.get("category") == "Technical"
     assert req.get("body") == "Cannot log in"
     assert req.get("unanswered_question") == "How do I reset password?"
+
+
+@pytest.mark.asyncio
+async def test_support_ticket_router_clears_create_request_from_previous_turn() -> None:
+    """Router clears any leftover create_request from previous turn to prevent duplicate tickets."""
+    state = {
+        "messages": [HumanMessage(content="Hello")],
+        "support_ticket_create_request": {
+            "category": "Technical",
+            "body": "Old ticket that was already processed",
+        },
+    }
+    out = await support_ticket_router_node(state)
+    assert out.get("support_ticket_route") == "normal"
+    assert out.get("support_ticket_create_request") is None

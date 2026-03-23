@@ -71,7 +71,7 @@ async def emit_event(
     created_at_iso: str,
     message_id: Optional[str] = None,
     user_id: Optional[int] = None,
-    customer_id: Optional[int] = None,
+    customer_id: Optional[str] = None,
     content: Optional[str] = None,
     payload: Optional[dict[str, Any]] = None,
     learning_allowed: bool = True,
@@ -131,7 +131,7 @@ async def emit_trace_tool_events(
     trace: Optional[dict[str, Any]],
     assistant_message_id: Optional[str],
     user_id: Optional[int],
-    customer_id: Optional[int],
+    customer_id: Optional[str],
     learning_allowed: bool = True,
     learning_exclusion_reason: Optional[str] = None,
 ) -> None:

@@ -20,7 +20,7 @@ class AgentState(MessagesState):
     active_order_id: Optional[str] = None
     active_design_id: Optional[str] = None
     user_id: Optional[int] = None
-    customer_id: Optional[int] = None
+    customer_id: Optional[str] = None
     customer_name: Optional[str] = None
     trace_request_id: Optional[str] = None
     trace_created_at: Optional[datetime] = None

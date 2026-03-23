@@ -1,13 +1,19 @@
 """Chat endpoint: LangGraph agent orchestrator with intent-based routing."""
 
+import asyncio
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
 from typing import Any, Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage, HumanMessage
 from prisma import Prisma
+import redis.asyncio as aioredis
+import os
 
 from app.api.dependencies import get_current_user, get_current_user_optional, get_graph, get_prisma
 from app.core.config import get_settings
@@ -103,21 +109,89 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
+# Redis cache for high-level response caching
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+RESPONSE_CACHE_TTL = 3600  # 1 hour
+_response_cache_client: Optional[aioredis.Redis] = None
+_response_cache_lock = asyncio.Lock()
+
+
+async def _get_response_cache() -> Optional[aioredis.Redis]:
+    """Get or create Redis client for response caching."""
+    global _response_cache_client
+    if _response_cache_client is None:
+        async with _response_cache_lock:
+            if _response_cache_client is None:
+                try:
+                    _response_cache_client = await aioredis.from_url(
+                        f"redis://{REDIS_HOST}:{REDIS_PORT}",
+                        decode_responses=True,
+                        socket_connect_timeout=5
+                    )
+                    await _response_cache_client.ping()
+                    logger.info(f"Response cache connected at {REDIS_HOST}:{REDIS_PORT}")
+                except Exception as e:
+                    logger.warning(f"Response cache unavailable: {e}. High-level caching disabled.")
+                    _response_cache_client = None
+    return _response_cache_client
+
+
+def _generate_response_cache_key(message: str, customer_id: Optional[str], language: Optional[str]) -> str:
+    """Generate cache key for user query response."""
+    cache_data = {
+        "message": message.strip().lower(),
+        "customer_id": customer_id or "guest",
+        "language": language or "en"
+    }
+    cache_string = json.dumps(cache_data, sort_keys=True)
+    cache_hash = hashlib.sha256(cache_string.encode()).hexdigest()
+    return f"response:v1:{cache_hash}"
+
+
+async def _get_cached_response(cache_key: str) -> Optional[dict]:
+    """Retrieve cached response."""
+    redis = await _get_response_cache()
+    if not redis:
+        return None
+    try:
+        cached = await redis.get(cache_key)
+        if cached:
+            logger.info(f"✅ Response Cache HIT: {cache_key[:40]}...")
+            return json.loads(cached)
+        logger.debug(f"Response Cache MISS: {cache_key[:40]}...")
+        return None
+    except Exception as e:
+        logger.warning(f"Response cache retrieval error: {e}")
+        return None
+
+
+async def _set_cached_response(cache_key: str, response_data: dict) -> None:
+    """Store response in cache."""
+    redis = await _get_response_cache()
+    if not redis:
+        return
+    try:
+        await redis.setex(cache_key, RESPONSE_CACHE_TTL, json.dumps(response_data))
+        logger.info(f"💾 Cached response: {cache_key[:40]}...")
+    except Exception as e:
+        logger.warning(f"Response cache storage error: {e}")
+
 
 def _normalize_name(value: str) -> str:
     return " ".join((value or "").strip().lower().split())
 
 
 async def _resolve_customer_by_name(prisma: Prisma, raw_name: str):
-    """Resolve customer by full name or email from customer table."""
+    """Resolve customer by full name or email from the business users table."""
     needle = _normalize_name(raw_name)
     if not needle:
         return None
 
-    customers = await prisma.customer.find_many()
+    customers = await prisma.users.find_many()
     matches = []
     for customer in customers:
-        full_name = _normalize_name(f"{customer.firstname} {customer.lastname}")
+        full_name = _normalize_name(f"{customer.first_name or ''} {customer.last_name or ''}")
         email = _normalize_name(getattr(customer, "email", "") or "")
         if needle == full_name or (email and needle == email):
             matches.append(customer)
@@ -225,6 +299,635 @@ async def _latest_turn_index(prisma: Prisma, session_id: str) -> int:
         return 1
 
 
+async def _stream_chat_response(
+    body: ChatRequest,
+    prisma: Prisma,
+    graph,
+    current_user: Optional[UserOut],
+):
+    """Internal generator for streaming chat responses."""
+    logger.info("Chat | User query (streaming): %s", body.message)
+
+    settings = get_settings()
+    
+    # Check response cache FIRST (for streaming endpoint too)
+    customer_id = current_user.customer_id if current_user else None
+    cache_key = _generate_response_cache_key(body.message, customer_id, body.language)
+    cached_response = await _get_cached_response(cache_key)
+    
+    if cached_response:
+        logger.info("⚡ Returning cached response for streaming query")
+        # Stream the cached content
+        content = cached_response.get("content", "")
+        words = content.split()
+        for i, word in enumerate(words):
+            chunk_data = {
+                "type": "content",
+                "content": word + (" " if i < len(words) - 1 else ""),
+            }
+            yield f"data: {json.dumps(chunk_data)}\n\n"
+            await asyncio.sleep(0.01)  # Faster streaming for cached responses
+        
+        # Send final metadata
+        final_data = {
+            "type": "done",
+            "session_id": cached_response.get("session_id"),
+            "assistant_message_id": cached_response.get("assistant_message_id"),
+            "request_id": cached_response.get("request_id"),
+            "turn_index": cached_response.get("turn_index"),
+            "intent": cached_response.get("intent"),
+            "debug_trace": cached_response.get("debug_trace"),
+            "from_cache": True
+        }
+        yield f"data: {json.dumps(final_data)}\n\n"
+        return
+    
+    request_id = str(uuid4())
+    trace_created_at = datetime.now(timezone.utc)
+    user_state = UserState.REGISTERED if current_user else UserState.GUEST
+    roles = ["customer"] if current_user else []
+    consent_flags: dict[str, bool] = {
+        "long_term_personalization_opt_in": False,
+        "telemetry_learning_opt_in": True,
+    }
+    active_order_id: Optional[str] = None
+    active_design_id: Optional[str] = None
+    is_guest = user_state == UserState.GUEST
+    requested_session_id = f"guest-{request_id}" if is_guest else body.session_id
+    session_id = await get_or_create_session(prisma, requested_session_id)
+    base_trace = _new_base_trace(
+        request_id=request_id,
+        message=body.message,
+        created_at=trace_created_at,
+    )
+    created_at_iso = trace_created_at.isoformat()
+
+    session_feature = None
+    previous_user_message: Optional[str] = None
+    turn_index = 1
+    adaptation_inputs: dict[str, Any] = {}
+    correction_hints: list[str] = []
+    learning_preferences = {
+        "long_term_personalization_opt_in": False,
+        "telemetry_learning_opt_in": True,
+    }
+    release_wrqs_weights: dict[str, dict[str, float]] = {}
+
+    message_for_graph = body.message
+    response_lang: Optional[str] = None
+    lang_pref_for_graph: Optional[str] = body.language or None
+    if body.language and body.language != "en" and body.language in LANGUAGE_NAMES:
+        message_for_graph = await translate_to_english(body.message, settings)
+        response_lang = body.language
+        lang_pref_for_graph = None
+
+    messages = [HumanMessage(content=message_for_graph)]
+    config = {"configurable": {"thread_id": session_id}}
+
+    try:
+        customer_id = current_user.customer_id if current_user else None
+        customer_name = None
+        if current_user and current_user.name:
+            customer_name = current_user.name.strip()
+
+        selected_customer_name = (body.selected_customer_name or "").strip()
+        if selected_customer_name and current_user:
+            selected_customer = await _resolve_customer_by_name(prisma, selected_customer_name)
+            if not selected_customer:
+                raise HTTPException(status_code=404, detail="Selected customer was not found.")
+
+            selected_customer_id = str(selected_customer.id)
+            selected_display_name = f"{selected_customer.first_name or ''} {selected_customer.last_name or ''}".strip()
+            if customer_id is not None and customer_id != selected_customer_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You can only access your own customer data.",
+                )
+            customer_id = selected_customer_id
+            customer_name = selected_display_name
+
+        if user_state == UserState.REGISTERED and customer_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No customer is linked to this login. Provide selected_customer_name.",
+            )
+
+        if not is_guest and settings.ENABLE_LEARNING_GOVERNANCE and current_user:
+            learning_preferences = await get_learning_preferences(
+                prisma,
+                user_id=current_user.id,
+                customer_id=customer_id,
+            )
+            consent_flags = {
+                "long_term_personalization_opt_in": bool(
+                    learning_preferences.get("long_term_personalization_opt_in", False)
+                ),
+                "telemetry_learning_opt_in": bool(
+                    learning_preferences.get("telemetry_learning_opt_in", True)
+                ),
+            }
+
+        if settings.ENABLE_RELEASE_CONTROLS:
+            try:
+                active_wrqs = await get_active_wrqs_weights(prisma)
+                if active_wrqs:
+                    release_wrqs_weights = {
+                        "positive": dict(active_wrqs.get("positive_weights", {}) or {}),
+                        "penalty": dict(active_wrqs.get("penalty_weights", {}) or {}),
+                    }
+            except Exception as exc:
+                logger.warning("Release WRQS lookup skipped: %s", exc)
+
+        if not is_guest and (settings.ENABLE_LEARNING_SCORING or settings.ENABLE_LEARNING_ONLINE_ADAPTATION):
+            session_feature = await get_or_create_session_feature(
+                prisma,
+                session_id=session_id,
+                user_id=current_user.id if current_user else None,
+                customer_id=customer_id,
+            )
+            turn_index = int(session_feature.turn_index) + 1
+            previous_user_message = await get_latest_user_message(prisma, session_id)
+
+            if settings.ENABLE_LEARNING_ONLINE_ADAPTATION:
+                session_feature = await expire_adaptation(
+                    prisma,
+                    session_id=session_id,
+                    current_turn_index=turn_index,
+                )
+                adaptation_inputs = adaptation_state(session_feature)
+
+        if not is_guest:
+            correction_hints = await load_correction_hints(
+                prisma,
+                session_id=session_id,
+                user_id=current_user.id if current_user else None,
+                customer_id=customer_id,
+            )
+
+        result = await graph.ainvoke(
+            {
+                "messages": messages,
+                "user_state": user_state.value,
+                "roles": roles,
+                "consent_flags": consent_flags,
+                "active_order_id": active_order_id,
+                "active_design_id": active_design_id,
+                "user_id": current_user.id if current_user else None,
+                "customer_id": customer_id,
+                "customer_name": customer_name,
+                "trace_request_id": request_id,
+                "trace_created_at": trace_created_at,
+                "learning_turn_index": turn_index,
+                "correction_hints": correction_hints,
+                "release_wrqs_weights": release_wrqs_weights or {},
+                "lang_pref": lang_pref_for_graph,
+                **adaptation_inputs,
+                "debug_trace": base_trace,
+            },
+            config=config,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("LangGraph invoke failed: %s", e)
+        raise HTTPException(status_code=500, detail="The assistant encountered an error. Please try again.")
+
+    msgs = result.get("messages") or []
+    content = ""
+    for m in reversed(msgs):
+        if isinstance(m, AIMessage):
+            content = m.content if isinstance(m.content, str) else str(m.content)
+            break
+
+    if response_lang and content:
+        content = await translate_to_language(content, response_lang, settings)
+
+    create_request = result.get("support_ticket_create_request")
+    ticket_id = None
+    logger.info(f"Chat endpoint: Checking support_ticket_create_request: {create_request}")
+    # Only create if it's a dict with actual content (not empty dict)
+    if isinstance(create_request, dict) and create_request and create_request.get("category") and create_request.get("body"):
+        logger.info(f"Chat endpoint: Creating support ticket for category={create_request.get('category')}")
+        try:
+            support_ticket = await prisma.supportticket.create(
+                data={
+                    "sessionId": session_id,
+                    "userId": current_user.id if current_user else None,
+                    "customerId": customer_id,
+                    "category": str(create_request["category"]),
+                    "body": str(create_request["body"]),
+                    "unansweredQuestionSummary": create_request.get("unanswered_question"),
+                    "status": "open",
+                }
+            )
+            ticket_id = support_ticket.id
+        except Exception as e:
+            logger.warning("Support ticket creation failed: %s", e)
+
+    debug_trace = result.get("debug_trace")
+    if not isinstance(debug_trace, dict):
+        debug_trace = base_trace
+
+    policy_allow_raw = result.get("policy_allow")
+    policy_allow = bool(policy_allow_raw) if isinstance(policy_allow_raw, bool) else False
+    policy_intent = str(result.get("policy_intent") or "UNKNOWN")
+    policy_domain = str(result.get("policy_domain") or "OFF_DOMAIN")
+    policy_confidence_raw = result.get("policy_confidence")
+    policy_confidence = (
+        float(policy_confidence_raw)
+        if isinstance(policy_confidence_raw, (float, int))
+        else None
+    )
+    policy_reason_code_raw = result.get("policy_reason_code")
+    policy_reason_code = str(policy_reason_code_raw) if isinstance(policy_reason_code_raw, str) else None
+    policy_decision_source_raw = result.get("policy_decision_source")
+    policy_decision_source = (
+        str(policy_decision_source_raw)
+        if isinstance(policy_decision_source_raw, str)
+        else "unknown"
+    )
+
+    await save_policy_audit(
+        prisma,
+        request_id=request_id,
+        session_id=session_id,
+        user_id=current_user.id if current_user else None,
+        user_state=user_state,
+        message=body.message,
+        policy_intent=policy_intent,
+        policy_domain=policy_domain,
+        classifier_confidence=policy_confidence,
+        allow=policy_allow,
+        reason_code=policy_reason_code,
+        decision_source=policy_decision_source,
+        trace=debug_trace,
+    )
+
+    learning_guardrail = classify_learning_eligibility(
+        content=body.message,
+        policy_allow=policy_allow,
+        policy_reason_code=policy_reason_code,
+        telemetry_opt_in=bool(learning_preferences.get("telemetry_learning_opt_in", True)),
+    )
+    learning_allowed = bool(learning_guardrail.learning_allowed)
+    learning_exclusion_reason = learning_guardrail.exclusion_reason_code
+
+    debug_steps = debug_trace.get("steps")
+    if isinstance(debug_steps, list):
+        debug_steps.append(
+            {
+                "step": "learning_guardrails",
+                "agent": "learning_engine",
+                "status": "ok" if learning_allowed else "error",
+                "summary": (
+                    "Learning guardrails allow this turn for learning."
+                    if learning_allowed
+                    else "Learning guardrails excluded this turn from learning."
+                ),
+                "details": {
+                    "learning_allowed": learning_allowed,
+                    "exclusion_reason_code": learning_exclusion_reason,
+                    "policy_reason_code": policy_reason_code,
+                    "telemetry_opt_in": bool(learning_preferences.get("telemetry_learning_opt_in", True)),
+                },
+            }
+        )
+
+    if settings.ENABLE_RELEASE_CONTROLS:
+        try:
+            component_snapshot = await snapshot_component_versions(
+                prisma,
+                settings=settings,
+                status="STABLE",
+                canary_percent=0,
+            )
+            if isinstance(debug_steps, list):
+                debug_steps.append(
+                    {
+                        "step": "release_control_context",
+                        "agent": "learning_engine",
+                        "status": "ok",
+                        "summary": "Loaded component version snapshot for release controls.",
+                        "details": {
+                            "components": {
+                                key: value.get("version_hash")
+                                for key, value in component_snapshot.items()
+                            }
+                        },
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Release snapshot skipped: %s", exc)
+
+    if settings.ENABLE_OPS_DASHBOARD:
+        try:
+            ops_snapshot = await get_ops_snapshot(prisma)
+            if isinstance(debug_steps, list):
+                debug_steps.append(
+                    {
+                        "step": "ops_kpi_snapshot",
+                        "agent": "learning_engine",
+                        "status": "ok",
+                        "summary": "Attached compact KPI snapshot for debug trace.",
+                        "details": ops_snapshot,
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Ops snapshot skipped: %s", exc)
+
+    intent: Literal["sql", "rag", "hybrid"] = result.get("intent") or ("rag" if not policy_allow else "hybrid")
+    message_ids = {"user_message_id": None, "assistant_message_id": None}
+
+    learning_step_details: dict[str, Any] = {}
+    if settings.ENABLE_LEARNING_SCORING and learning_allowed:
+        rephrase_count = 0
+        handoff_click = False
+        if session_feature is not None:
+            rephrase_increment = 1 if detect_rephrase(body.message, previous_user_message) else 0
+            rephrase_count = int(session_feature.rephrase_count) + rephrase_increment
+            handoff_click = int(session_feature.handoff_clicks) > 0
+
+        quality_input = _build_quality_input(
+            intent=intent,
+            result=result,
+            answer_text=content,
+            rephrase_count=rephrase_count,
+            handoff_click=handoff_click,
+        )
+        tqs = compute_tqs(quality_input, wrqs_weights=release_wrqs_weights or None)
+        kgs = compute_kgs(quality_input)
+        quality = classify_turn_quality(
+            tqs,
+            kgs,
+            low_tqs_threshold=settings.LEARNING_LOW_TQS_THRESHOLD,
+            high_kgs_threshold=settings.LEARNING_HIGH_KGS_THRESHOLD,
+            critical_kgs_threshold=settings.LEARNING_CRITICAL_KGS_THRESHOLD,
+        )
+        learning_step_details = {
+            "turn_index": turn_index,
+            "tqs": quality.tqs,
+            "kgs": quality.kgs,
+            "low_tqs": quality.low_tqs,
+            "high_kgs": quality.high_kgs,
+            "critical_kgs": quality.critical_kgs,
+            "rephrase_count": rephrase_count,
+            "handoff_click": handoff_click,
+            "intent": intent,
+        }
+        debug_steps = debug_trace.get("steps")
+        if isinstance(debug_steps, list):
+            debug_steps.append(
+                {
+                    "step": "learning_turn_quality",
+                    "agent": "learning_engine",
+                    "status": "ok",
+                    "summary": "Computed TQS/KGS quality scores for this turn.",
+                    "details": learning_step_details,
+                }
+            )
+
+        if session_feature is not None:
+            await persist_turn_scores(
+                prisma,
+                session_id=session_id,
+                turn_index=turn_index,
+                tqs=quality.tqs,
+                kgs=quality.kgs,
+                rephrase_count=rephrase_count,
+            )
+
+            adaptation_reason_codes: list[str] = []
+            if settings.ENABLE_LEARNING_ONLINE_ADAPTATION:
+                decision = evaluate_adaptation(
+                    tqs=quality.tqs,
+                    kgs=quality.kgs,
+                    rephrase_count=rephrase_count,
+                    handoff_clicks=int(session_feature.handoff_clicks),
+                    current_turn_index=turn_index,
+                    low_tqs_threshold=settings.LEARNING_LOW_TQS_THRESHOLD,
+                    high_kgs_threshold=settings.LEARNING_HIGH_KGS_THRESHOLD,
+                    rag_topk_adapt=settings.LEARNING_RAG_TOPK_ADAPT,
+                    ttl_turns=settings.LEARNING_ADAPT_TTL_TURNS,
+                )
+                adaptation_reason_codes = decision.reason_codes
+                if decision.should_apply:
+                    await apply_adaptation(
+                        prisma,
+                        session_id=session_id,
+                        decision=decision,
+                    )
+            learning_step_details["adaptation_reasons"] = adaptation_reason_codes
+
+            if quality.critical_kgs:
+                topic_key = build_gap_topic_key(intent, body.message)
+                await upsert_knowledge_gap_item(
+                    prisma,
+                    topic_key=topic_key,
+                    intent=intent,
+                    trigger_source="KGS_CRITICAL",
+                    score=quality.kgs,
+                    request_id=request_id,
+                    session_id=session_id,
+                )
+    elif settings.ENABLE_LEARNING_SCORING and not learning_allowed:
+        if isinstance(debug_steps, list):
+            debug_steps.append(
+                {
+                    "step": "learning_turn_quality",
+                    "agent": "learning_engine",
+                    "status": "info",
+                    "summary": "Skipped TQS/KGS scoring due to learning guardrail exclusion.",
+                    "details": {
+                        "learning_allowed": False,
+                        "exclusion_reason_code": learning_exclusion_reason,
+                    },
+                }
+            )
+
+    if not is_guest:
+        message_ids = await save_turn(prisma, session_id, body.message, content, assistant_trace=debug_trace)
+
+    if settings.ENABLE_LEARNING_GOVERNANCE and not learning_allowed:
+        try:
+            await create_learning_exclusion_audit(
+                prisma,
+                request_id=request_id,
+                session_id=session_id,
+                message_id=message_ids.get("assistant_message_id"),
+                user_id=current_user.id if current_user else None,
+                customer_id=current_user.customer_id if current_user else None,
+                exclusion_reason_code=learning_exclusion_reason or "UNKNOWN_EXCLUSION",
+                policy_reason_code=policy_reason_code,
+                content=body.message,
+            )
+        except Exception as exc:
+            logger.warning("Learning exclusion audit skipped: %s", exc)
+
+    if settings.ENABLE_LEARNING_TELEMETRY:
+        await emit_event(
+            prisma,
+            request_id=request_id,
+            session_id=session_id,
+            turn_index=turn_index,
+            event_type=EVENT_USER_MSG,
+            created_at_iso=created_at_iso,
+            message_id=message_ids.get("user_message_id"),
+            user_id=current_user.id if current_user else None,
+            customer_id=current_user.customer_id if current_user else None,
+            content=body.message,
+            payload={"intent": intent},
+            learning_allowed=learning_allowed,
+            learning_exclusion_reason=learning_exclusion_reason,
+        )
+        await emit_event(
+            prisma,
+            request_id=request_id,
+            session_id=session_id,
+            turn_index=turn_index,
+            event_type=EVENT_ASSISTANT_MSG,
+            created_at_iso=created_at_iso,
+            message_id=message_ids.get("assistant_message_id"),
+            user_id=current_user.id if current_user else None,
+            customer_id=current_user.customer_id if current_user else None,
+            content=content,
+            payload={"intent": intent, "selected_candidate_id": result.get("selected_candidate_id")},
+            learning_allowed=learning_allowed,
+            learning_exclusion_reason=learning_exclusion_reason,
+        )
+
+        if settings.ENABLE_LEARNING_SCORING and learning_step_details:
+            await emit_event(
+                prisma,
+                request_id=request_id,
+                session_id=session_id,
+                turn_index=turn_index,
+                event_type=EVENT_TURN_SCORE,
+                created_at_iso=created_at_iso,
+                message_id=message_ids.get("assistant_message_id"),
+                user_id=current_user.id if current_user else None,
+                customer_id=current_user.customer_id if current_user else None,
+                payload=learning_step_details,
+                learning_allowed=learning_allowed,
+                learning_exclusion_reason=learning_exclusion_reason,
+            )
+
+        candidate_set = result.get("candidate_set")
+        candidate_scores = result.get("candidate_scores")
+        if isinstance(candidate_set, list) or isinstance(candidate_scores, list):
+            await emit_event(
+                prisma,
+                request_id=request_id,
+                session_id=session_id,
+                turn_index=turn_index,
+                event_type=EVENT_CANDIDATE_SNAPSHOT,
+                created_at_iso=created_at_iso,
+                message_id=message_ids.get("assistant_message_id"),
+                user_id=current_user.id if current_user else None,
+                customer_id=current_user.customer_id if current_user else None,
+                payload={
+                    "selected_candidate_id": result.get("selected_candidate_id"),
+                    "candidate_set": candidate_set if isinstance(candidate_set, list) else [],
+                    "candidate_scores": candidate_scores if isinstance(candidate_scores, list) else [],
+                },
+                learning_allowed=learning_allowed,
+                learning_exclusion_reason=learning_exclusion_reason,
+            )
+
+        await emit_trace_tool_events(
+            prisma,
+            request_id=request_id,
+            session_id=session_id,
+            turn_index=turn_index,
+            created_at_iso=created_at_iso,
+            trace=debug_trace,
+            assistant_message_id=message_ids.get("assistant_message_id"),
+            user_id=current_user.id if current_user else None,
+            customer_id=current_user.customer_id if current_user else None,
+            learning_allowed=learning_allowed,
+            learning_exclusion_reason=learning_exclusion_reason,
+        )
+
+    # Stream the content word by word with small delay for visible streaming effect
+    words = content.split()
+    for i, word in enumerate(words):
+        chunk_data = {
+            "type": "content",
+            "content": word + (" " if i < len(words) - 1 else ""),
+        }
+        yield f"data: {json.dumps(chunk_data)}\n\n"
+        await asyncio.sleep(0.03)  # 30ms delay between words for smooth streaming effect
+
+    # Add support ticket suffix if needed
+    if ticket_id is not None:
+        suffix = f" Your support ticket #{ticket_id} has been created."
+        suffix_words = suffix.split()
+        for i, word in enumerate(suffix_words):
+            chunk_data = {
+                "type": "content",
+                "content": word + (" " if i < len(suffix_words) - 1 else ""),
+            }
+            yield f"data: {json.dumps(chunk_data)}\n\n"
+            await asyncio.sleep(0.03)
+
+    # Cache only successful responses (no SQL errors, no exceptions)
+    sql_metadata = result.get("sql_metadata") if isinstance(result.get("sql_metadata"), dict) else {}
+    had_sql_error = bool(sql_metadata.get("had_error", False))
+    
+    # Also check if the content indicates an error
+    is_error_message = (
+        "database error" in content.lower() or
+        "error occurred" in content.lower() or
+        "please try rephrasing" in content.lower()
+    )
+    
+    if not had_sql_error and not is_error_message:
+        response_data = {
+            "content": content,
+            "intent": intent,
+            "session_id": session_id,
+            "assistant_message_id": message_ids.get("assistant_message_id"),
+            "request_id": request_id,
+            "turn_index": turn_index,
+            "debug_trace": debug_trace,
+        }
+        await _set_cached_response(cache_key, response_data)
+        logger.info(f"💾 Cached successful response for query: {body.message[:50]}...")
+    else:
+        logger.info(f"⚠️ Skipping cache for query with error (sql_error={had_sql_error}, error_msg={is_error_message}): {body.message[:50]}...")
+    
+    # Send final metadata
+    final_data = {
+        "type": "done",
+        "session_id": session_id,
+        "assistant_message_id": message_ids.get("assistant_message_id"),
+        "request_id": request_id,
+        "turn_index": turn_index,
+        "intent": intent,
+        "debug_trace": debug_trace,
+        "from_cache": False
+    }
+    yield f"data: {json.dumps(final_data)}\n\n"
+
+
+@router.post("/stream")
+async def post_chat_stream(
+    body: ChatRequest,
+    prisma: Prisma = Depends(get_prisma),
+    graph=Depends(get_graph),
+    current_user: Optional[UserOut] = Depends(get_current_user_optional),
+):
+    """Process user message via LangGraph orchestrator with streaming response."""
+    return StreamingResponse(
+        _stream_chat_response(body, prisma, graph, current_user),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("", response_model=ChatResponse)
 async def post_chat(
     body: ChatRequest,
@@ -236,6 +939,16 @@ async def post_chat(
     logger.info("Chat | User query: %s", body.message)
 
     settings = get_settings()
+    
+    # Check response cache FIRST (before any processing)
+    customer_id = current_user.customer_id if current_user else None
+    cache_key = _generate_response_cache_key(body.message, customer_id, body.language)
+    cached_response = await _get_cached_response(cache_key)
+    
+    if cached_response:
+        logger.info("⚡ Returning cached response for query")
+        return ChatResponse(**cached_response)
+    
     request_id = str(uuid4())
     trace_created_at = datetime.now(timezone.utc)
     user_state = UserState.REGISTERED if current_user else UserState.GUEST
@@ -284,8 +997,8 @@ async def post_chat(
     try:
         customer_id = current_user.customer_id if current_user else None
         customer_name = None
-        if current_user and current_user.customer:
-            customer_name = f"{current_user.customer.firstname} {current_user.customer.lastname}".strip()
+        if current_user and current_user.name:
+            customer_name = current_user.name.strip()
 
         selected_customer_name = (body.selected_customer_name or "").strip()
         if selected_customer_name and current_user:
@@ -293,9 +1006,9 @@ async def post_chat(
             if not selected_customer:
                 raise HTTPException(status_code=404, detail="Selected customer was not found.")
 
-            selected_customer_id = int(selected_customer.id)
-            selected_display_name = f"{selected_customer.firstname} {selected_customer.lastname}".strip()
-            if customer_id is not None and int(customer_id) != selected_customer_id:
+            selected_customer_id = str(selected_customer.id)
+            selected_display_name = f"{selected_customer.first_name or ''} {selected_customer.last_name or ''}".strip()
+            if customer_id is not None and customer_id != selected_customer_id:
                 raise HTTPException(
                     status_code=403,
                     detail="You can only access your own customer data.",
@@ -402,7 +1115,10 @@ async def post_chat(
 
     # Create support ticket when the flow returned a create request
     create_request = result.get("support_ticket_create_request")
-    if isinstance(create_request, dict) and create_request.get("category") and create_request.get("body"):
+    logger.info(f"Chat stream endpoint: Checking support_ticket_create_request: {create_request}")
+    # Only create if it's a dict with actual content (not empty dict)
+    if isinstance(create_request, dict) and create_request and create_request.get("category") and create_request.get("body"):
+        logger.info(f"Chat stream endpoint: Creating support ticket for category={create_request.get('category')}")
         try:
             support_ticket = await prisma.supportticket.create(
                 data={
@@ -746,7 +1462,7 @@ async def post_chat(
             learning_exclusion_reason=learning_exclusion_reason,
         )
 
-    return ChatResponse(
+    response = ChatResponse(
         content=content,
         intent=intent,
         session_id=session_id,
@@ -755,6 +1471,34 @@ async def post_chat(
         turn_index=turn_index,
         debug_trace=debug_trace,
     )
+    
+    # Cache only successful responses (no SQL errors, no exceptions)
+    sql_metadata = result.get("sql_metadata") if isinstance(result.get("sql_metadata"), dict) else {}
+    had_sql_error = bool(sql_metadata.get("had_error", False))
+    
+    # Also check if the content indicates an error
+    is_error_message = (
+        "database error" in content.lower() or
+        "error occurred" in content.lower() or
+        "please try rephrasing" in content.lower()
+    )
+    
+    if not had_sql_error and not is_error_message:
+        response_data = {
+            "content": content,
+            "intent": intent,
+            "session_id": session_id,
+            "assistant_message_id": message_ids.get("assistant_message_id"),
+            "request_id": request_id,
+            "turn_index": turn_index,
+            "debug_trace": debug_trace,
+        }
+        await _set_cached_response(cache_key, response_data)
+        logger.info(f"💾 Cached successful response for query: {body.message[:50]}...")
+    else:
+        logger.info(f"⚠️ Skipping cache for query with error (sql_error={had_sql_error}, error_msg={is_error_message}): {body.message[:50]}...")
+    
+    return response
 
 
 @router.post("/feedback", response_model=ChatFeedbackResponse)

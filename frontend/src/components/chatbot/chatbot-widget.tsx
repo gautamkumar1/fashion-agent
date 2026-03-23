@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { useChatSession } from '@/contexts/chat-session-context'
 import { ChatbotHeader } from './chatbot-header'
@@ -9,7 +10,7 @@ import { ChatbotSettings } from './chatbot-settings'
 import { ChatbotEmailModal } from './chatbot-email-modal'
 import {
   getLearningPreferences,
-  postChat,
+  postChatStream,
   postChatFeedback,
   postChatHandoff,
   putLearningPreferences,
@@ -119,35 +120,81 @@ export function ChatbotWidget() {
     setIsLoading(true)
     if (isVoice) setIsVoiceTurnLoading(true)
 
-    // Use shared session (from main chat) when available so both use same backend session
     const sessionToUse = chatSession?.sharedBackendSessionId ?? sessionId
 
+    const assistantMessageId = `assistant-${Date.now()}`
+    let fullContent = ''
+    let newSessionId: string | null = null
+    let backendMsgId: string | null | undefined = undefined
+    let messageAdded = false
+
     try {
-      const response = await postChat(content, sessionToUse, selectedLanguage, isVoice)
-      const newSessionId = response.session_id ?? null
-      setSessionId(newSessionId)
-      chatSession?.setSharedBackendSessionId(newSessionId)
-      const assistantMessage: Message = {
-        id: `assistant-${Date.now()}`,
-        role: 'assistant',
-        content: response.content ?? '',
-        timestamp: new Date(),
-        backendMessageId: response.assistant_message_id ?? undefined,
-        feedbackType: null,
-        isVoiceResponse: isVoice || undefined,
+      for await (const chunk of postChatStream(content, sessionToUse, selectedLanguage, isVoice)) {
+        if (chunk.type === 'content' && chunk.content) {
+          fullContent += chunk.content
+          flushSync(() => {
+            setMessages((prev) => {
+              // Add the message only when first content arrives
+              if (!messageAdded) {
+                messageAdded = true
+                const assistantMessage: Message = {
+                  id: assistantMessageId,
+                  role: 'assistant',
+                  content: fullContent,
+                  timestamp: new Date(),
+                  backendMessageId: undefined,
+                  feedbackType: null,
+                  isVoiceResponse: isVoice || undefined,
+                }
+                return [...prev, assistantMessage]
+              }
+              // Update existing message with new content
+              return prev.map((msg) =>
+                msg.id === assistantMessageId
+                  ? { ...msg, content: fullContent }
+                  : msg
+              )
+            })
+          })
+        } else if (chunk.type === 'done') {
+          newSessionId = chunk.session_id ?? null
+          backendMsgId = chunk.assistant_message_id
+          setSessionId(newSessionId)
+          chatSession?.setSharedBackendSessionId(newSessionId)
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantMessageId
+                ? { ...msg, backendMessageId: backendMsgId ?? undefined }
+                : msg
+            )
+          )
+        }
       }
-      setMessages((prev) => [...prev, assistantMessage])
-      return response.content ?? ''
+      return fullContent
     } catch (err) {
       const errorContent =
         err instanceof Error ? err.message : 'Something went wrong. Please try again.'
-      const errorMessage: Message = {
-        id: `assistant-error-${Date.now()}`,
-        role: 'assistant',
-        content: errorContent,
-        timestamp: new Date(),
-      }
-      setMessages((prev) => [...prev, errorMessage])
+      setMessages((prev) => {
+        // If message was never added, add it now with error content
+        if (!messageAdded) {
+          const errorMessage: Message = {
+            id: assistantMessageId,
+            role: 'assistant',
+            content: errorContent,
+            timestamp: new Date(),
+            backendMessageId: undefined,
+            feedbackType: null,
+            isVoiceResponse: isVoice || undefined,
+          }
+          return [...prev, errorMessage]
+        }
+        // Otherwise update existing message
+        return prev.map((msg) =>
+          msg.id === assistantMessageId
+            ? { ...msg, content: errorContent }
+            : msg
+        )
+      })
       return undefined
     } finally {
       setIsLoading(false)
