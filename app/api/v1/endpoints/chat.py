@@ -869,17 +869,31 @@ async def _stream_chat_response(
             yield f"data: {json.dumps(chunk_data)}\n\n"
             await asyncio.sleep(0.03)
 
-    # Cache the response for future identical queries
-    response_data = {
-        "content": content,
-        "intent": intent,
-        "session_id": session_id,
-        "assistant_message_id": message_ids.get("assistant_message_id"),
-        "request_id": request_id,
-        "turn_index": turn_index,
-        "debug_trace": debug_trace,
-    }
-    await _set_cached_response(cache_key, response_data)
+    # Cache only successful responses (no SQL errors, no exceptions)
+    sql_metadata = result.get("sql_metadata") if isinstance(result.get("sql_metadata"), dict) else {}
+    had_sql_error = bool(sql_metadata.get("had_error", False))
+    
+    # Also check if the content indicates an error
+    is_error_message = (
+        "database error" in content.lower() or
+        "error occurred" in content.lower() or
+        "please try rephrasing" in content.lower()
+    )
+    
+    if not had_sql_error and not is_error_message:
+        response_data = {
+            "content": content,
+            "intent": intent,
+            "session_id": session_id,
+            "assistant_message_id": message_ids.get("assistant_message_id"),
+            "request_id": request_id,
+            "turn_index": turn_index,
+            "debug_trace": debug_trace,
+        }
+        await _set_cached_response(cache_key, response_data)
+        logger.info(f"💾 Cached successful response for query: {body.message[:50]}...")
+    else:
+        logger.info(f"⚠️ Skipping cache for query with error (sql_error={had_sql_error}, error_msg={is_error_message}): {body.message[:50]}...")
     
     # Send final metadata
     final_data = {
@@ -1458,17 +1472,31 @@ async def post_chat(
         debug_trace=debug_trace,
     )
     
-    # Cache the response for future identical queries
-    response_data = {
-        "content": content,
-        "intent": intent,
-        "session_id": session_id,
-        "assistant_message_id": message_ids.get("assistant_message_id"),
-        "request_id": request_id,
-        "turn_index": turn_index,
-        "debug_trace": debug_trace,
-    }
-    await _set_cached_response(cache_key, response_data)
+    # Cache only successful responses (no SQL errors, no exceptions)
+    sql_metadata = result.get("sql_metadata") if isinstance(result.get("sql_metadata"), dict) else {}
+    had_sql_error = bool(sql_metadata.get("had_error", False))
+    
+    # Also check if the content indicates an error
+    is_error_message = (
+        "database error" in content.lower() or
+        "error occurred" in content.lower() or
+        "please try rephrasing" in content.lower()
+    )
+    
+    if not had_sql_error and not is_error_message:
+        response_data = {
+            "content": content,
+            "intent": intent,
+            "session_id": session_id,
+            "assistant_message_id": message_ids.get("assistant_message_id"),
+            "request_id": request_id,
+            "turn_index": turn_index,
+            "debug_trace": debug_trace,
+        }
+        await _set_cached_response(cache_key, response_data)
+        logger.info(f"💾 Cached successful response for query: {body.message[:50]}...")
+    else:
+        logger.info(f"⚠️ Skipping cache for query with error (sql_error={had_sql_error}, error_msg={is_error_message}): {body.message[:50]}...")
     
     return response
 

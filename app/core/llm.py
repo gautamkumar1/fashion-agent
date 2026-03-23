@@ -184,58 +184,62 @@ async def chat(
     if cached_response:
         return cached_response
     
-    normalized_url = (url or "").strip().lower()
-    is_openai = "/v1/chat/completions" in normalized_url or "openai" in normalized_url
-    is_ollama_chat = normalized_url.endswith("/api/chat") or "/api/chat?" in normalized_url
+    try:
+        normalized_url = (url or "").strip().lower()
+        is_openai = "/v1/chat/completions" in normalized_url or "openai" in normalized_url
+        is_ollama_chat = normalized_url.endswith("/api/chat") or "/api/chat?" in normalized_url
 
-    # Fully deterministic when temperature is 0: top_p=0.0, seed for reproducibility
-    top_p = 0.0 if temperature == 0.0 else 0.95
+        # Fully deterministic when temperature is 0: top_p=0.0, seed for reproducibility
+        top_p = 0.0 if temperature == 0.0 else 0.95
 
-    if is_openai:
-        # OpenAI-compatible endpoint (vLLM, LiteLLM, OpenAI itself)
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "model": "default",  # or your model name
-            "temperature": temperature,
-            "max_tokens": max_tokens or 2048,
-            "top_p": top_p,
-            "top_k": 1,
-            "seed": seed,
-        }
-        if stop:
-            payload["stop"] = stop
-    elif is_ollama_chat:
-        payload = {
-            "model": DEFAULT_OLLAMA_MODEL,
-            "messages": messages,
-            "stream": False,
-            "options": {
+        if is_openai:
+            # OpenAI-compatible endpoint (vLLM, LiteLLM, OpenAI itself)
+            payload: dict[str, Any] = {
+                "messages": messages,
+                "model": "default",  # or your model name
                 "temperature": temperature,
+                "max_tokens": max_tokens or 2048,
                 "top_p": top_p,
                 "top_k": 1,
                 "seed": seed,
-                "num_predict": max_tokens or 2048,
-            },
-        }
-        if stop:
-            payload["options"]["stop"] = stop
-    else:
-        # Llama-style / simple endpoint (llama.cpp server, etc.)
-        payload = _messages_to_llama_format(messages)
-        payload["temperature"] = temperature
-        payload["top_p"] = top_p
-        payload["top_k"] = 1
-        payload["seed"] = seed
-        if max_tokens is not None:
-            # Our local AI server maps this to Ollama's num_predict.
-            payload["max_tokens"] = max_tokens
-        if stop:
-            payload["stop"] = stop
+            }
+            if stop:
+                payload["stop"] = stop
+        elif is_ollama_chat:
+            payload = {
+                "model": DEFAULT_OLLAMA_MODEL,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "top_k": 1,
+                    "seed": seed,
+                    "num_predict": max_tokens or 2048,
+                },
+            }
+            if stop:
+                payload["options"]["stop"] = stop
+        else:
+            # Llama-style / simple endpoint (llama.cpp server, etc.)
+            payload = _messages_to_llama_format(messages)
+            payload["temperature"] = temperature
+            payload["top_p"] = top_p
+            payload["top_k"] = 1
+            payload["seed"] = seed
+            if max_tokens is not None:
+                # Our local AI server maps this to Ollama's num_predict.
+                payload["max_tokens"] = max_tokens
+            if stop:
+                payload["stop"] = stop
 
-    client = await _get_shared_client()
-    response = await client.post(url, json=payload, timeout=timeout or CHAT_TIMEOUT)
-    response.raise_for_status()
-    data = response.json()
+        client = await _get_shared_client()
+        response = await client.post(url, json=payload, timeout=timeout or CHAT_TIMEOUT)
+        response.raise_for_status()
+        data = response.json()
+    except Exception:
+        # Don't cache errors - let the exception propagate
+        raise
 
     # OpenAI-style response parsing
     if "choices" in data and len(data["choices"]) > 0:
@@ -243,7 +247,7 @@ async def chat(
         content = msg.get("content") if isinstance(msg, dict) else None
         if content is not None:
             result = content.strip() if isinstance(content, str) else str(content)
-            # Cache the response
+            # Cache only successful responses
             await _set_cached_response(cache_key, result)
             return result
 
@@ -252,7 +256,7 @@ async def chat(
     if isinstance(message, dict) and message.get("content") is not None:
         content = message["content"]
         result = content.strip() if isinstance(content, str) else str(content)
-        # Cache the response
+        # Cache only successful responses
         await _set_cached_response(cache_key, result)
         return result
 
@@ -261,10 +265,11 @@ async def chat(
         if key in data:
             c = data[key]
             result = (c.strip() if isinstance(c, str) else str(c))
-            # Cache the response
+            # Cache only successful responses
             await _set_cached_response(cache_key, result)
             return result
 
+    # If we reach here, response parsing failed - don't cache
     raise ValueError(f"Could not extract assistant content from response: {list(data.keys())}")
 
 def _lc_messages_to_dict(messages: List[BaseMessage]) -> list[dict[str, str]]:
